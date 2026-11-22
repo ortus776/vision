@@ -21,9 +21,9 @@ Launcher теперь автоматически запускает **PresentMon
 
 ```powershell
 # Та же сцена, настройки графики и характер нажатий; переключитесь в игру.
-.\tools\test_collector.cmd -Variant baseline -WindowTitle "PUBG" -Seconds 90
-.\tools\test_collector.cmd -Variant held -WindowTitle "PUBG" -Seconds 90
-.\tools\test_collector.cmd -Variant png-store -WindowTitle "PUBG" -Seconds 90
+.\tools\test_collector.cmd -Variant baseline -WindowTitle "PUBG: BATTLEGROUNDS" -Seconds 90
+.\tools\test_collector.cmd -Variant held -WindowTitle "PUBG: BATTLEGROUNDS" -Seconds 90
+.\tools\test_collector.cmd -Variant png-store -WindowTitle "PUBG: BATTLEGROUNDS" -Seconds 90
 python tools/analyze_experiment.py --compare data/performance
 ```
 

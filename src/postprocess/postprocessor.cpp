@@ -37,17 +37,15 @@ std::vector<inference::Detection> decode(std::span<const inference::Candidate> c
     if (filtered.size() > settings.max_candidates) filtered.resize(settings.max_candidates);
     // NMS operates on original input-tensor boxes. Clipping must not change IoU.
     std::vector<inference::Candidate> kept;
-    kept.reserve(std::min(filtered.size(), settings.max_detections));
+    const auto capacity = std::min(filtered.size(), settings.max_detections);
+    if (!spec.output_has_nms) kept.reserve(capacity);
+    std::vector<inference::Detection> result;
+    result.reserve(capacity);
     for (const auto& c : filtered) {
         const bool suppressed = !spec.output_has_nms && std::any_of(kept.begin(), kept.end(), [&](const auto& other) {
             return other.class_id == c.class_id && iou(other.box, c.box) > settings.nms_iou;
         });
-        if (!suppressed) kept.push_back(c);
-        if (kept.size() == settings.max_detections) break;
-    }
-    std::vector<inference::Detection> result;
-    result.reserve(kept.size());
-    for (const auto& c : kept) {
+        if (suppressed) continue;
         inference::Box box{
             (c.box.left - static_cast<float>(t.padding_left)) / t.scale_x,
             (c.box.top - static_cast<float>(t.padding_top)) / t.scale_y,
@@ -58,7 +56,10 @@ std::vector<inference::Detection> decode(std::span<const inference::Candidate> c
         box.right = std::clamp(box.right, 0.F, static_cast<float>(t.source_size.width));
         box.top = std::clamp(box.top, 0.F, static_cast<float>(t.source_size.height));
         box.bottom = std::clamp(box.bottom, 0.F, static_cast<float>(t.source_size.height));
-        if (valid(box)) result.push_back({box, c.confidence, c.class_id});
+        if (!valid(box)) continue;
+        if (!spec.output_has_nms) kept.push_back(c);
+        result.push_back({box, c.confidence, c.class_id});
+        if (result.size() == settings.max_detections) break;
     }
     return result;
 }

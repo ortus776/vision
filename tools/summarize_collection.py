@@ -8,18 +8,21 @@ import sys
 
 def summarize(directory):
     session = json.loads((directory / 'session.json').read_text(encoding='utf-8'))
-    events = [json.loads(line) for line in (directory / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
-    samples = [event for event in events if event.get('type') == 'collection_performance']
-    finished = [event for event in events if event.get('type') == 'session_finished']
-    if not samples:
+    p, end = None, {}
+    with (directory / 'events.jsonl').open(encoding='utf-8') as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get('type') == 'collection_performance':
+                p = event
+            elif event.get('type') == 'session_finished':
+                end = event
+    if p is None:
         return None
-    p = samples[-1]
-    end = finished[-1] if finished else {}
     calls, frames, saved = p['capture_calls'], p['captured_frames'], p['saved']
     mean = lambda total, count: round(total / count, 3) if count else ''
     return dict(
         session=directory.name, variant=session['metadata'].get('collect_variant', 'unknown'),
-        finished=bool(finished), seconds=round(p['at_ms'] / 1000, 3),
+        finished=bool(end), seconds=round(p['at_ms'] / 1000, 3),
         saved=saved, captured=frames, requests=end.get('requested', ''),
         skips=end.get('capture_skips', ''), writer_rejected=end.get('writer_rejected', ''),
         writer_failed=end.get('writer_failed', ''),

@@ -18,7 +18,8 @@ def json_file(path):
 def json_lines(path):
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+    with path.open(encoding='utf-8-sig') as stream:
+        return [json.loads(line) for line in stream if line.strip()]
 
 
 def number(value):
@@ -29,8 +30,7 @@ def number(value):
         return None
 
 
-def percentile(values, quantile):
-    values = sorted(values)
+def percentile_sorted(values, quantile):
     at = (len(values) - 1) * quantile
     lower = math.floor(at)
     return values[lower] + (values[math.ceil(at)] - values[lower]) * (at - lower)
@@ -41,12 +41,16 @@ def metrics(frames):
     if not times:
         return dict(frames=0, average_fps=None, mean_ms=None, p95_ms=None, p99_ms=None, low_1_percent_fps=None,
                     over_16_67_ms=0, over_33_33_ms=0, interval_seconds=0)
-    slowest = sorted(times, reverse=True)[:max(1, math.ceil(len(times) * 0.01))]
-    return dict(frames=len(times), average_fps=round(1000 * len(times) / sum(times), 3),
-                mean_ms=round(sum(times) / len(times), 6), p95_ms=round(percentile(times, 0.95), 6),
-                p99_ms=round(percentile(times, 0.99), 6), low_1_percent_fps=round(1000 * len(slowest) / sum(slowest), 3),
-                over_16_67_ms=sum(t > 16.67 for t in times), over_33_33_ms=sum(t > 33.33 for t in times),
-                interval_seconds=round(sum(times) / 1000, 6))
+    total = sum(times)
+    times.sort()
+    count = len(times)
+    slow_count = math.ceil(count * 0.01)
+    return dict(frames=count, average_fps=round(1000 * count / total, 3),
+                mean_ms=round(total / count, 6), p95_ms=round(percentile_sorted(times, 0.95), 6),
+                p99_ms=round(percentile_sorted(times, 0.99), 6),
+                low_1_percent_fps=round(1000 * slow_count / sum(reversed(times[-slow_count:])), 3),
+                over_16_67_ms=count - bisect_right(times, 16.67), over_33_33_ms=count - bisect_right(times, 33.33),
+                interval_seconds=round(total / 1000, 6))
 
 
 class Intervals:
@@ -187,7 +191,7 @@ def analyze(directory):
     for frame in frames:
         begin, end = frame['start_qpc'], frame['end_qpc']
         state_index = bisect_right(state_ticks, begin) - 1
-        state = states[state_index]['state'] if state_index >= 0 else ('baseline' if not session else 'setup')
+        state = states[state_index]['state'] if state_index >= 0 else 'setup'
         # Exclude a whole game frame if it straddles a state boundary.
         crosses_state = bisect_left(state_ticks, end) > bisect_right(state_ticks, begin)
         frame['state'] = 'transition' if crosses_state else state
@@ -210,6 +214,8 @@ def analyze(directory):
                        captured_timeouts=sum(span.get('outcome') == 'timeout' for span in spans['capture']),
                        saved_images=len(manifest), measurement_start_qpc=start, measurement_end_qpc=stop)
     warnings = []
+    if not session and not states:
+        warnings.append('Baseline focus trace missing or empty; foreground time cannot be verified')
     if not measured:
         warnings.append('No eligible frames: check foreground focus and warmup duration')
     if diagnostics['trace_dropped']:

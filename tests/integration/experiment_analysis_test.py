@@ -59,7 +59,21 @@ class ExperimentAnalysis(unittest.TestCase):
                                       ('events.jsonl', [{'type': 'session_finished', 'trace_dropped': 0}]),
                                       ('frames.jsonl', [{'frame_id': 99, 'path': 'images/screenshot.png'}])]:
                 (session / filename).write_text('\n'.join(json.dumps(record) for record in records) + '\n', encoding='utf-8')
+        else:
+            (directory / 'run_trace.jsonl').write_text(json.dumps(dict(type='collection_status', qpc=begin, state='baseline')), encoding='utf-8')
         return begin
+
+    def test_baseline_needs_observed_focus(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            begin = self.fixture(directory)
+            trace = directory / 'run_trace.jsonl'
+            trace.write_text(json.dumps(dict(type='collection_status', qpc=begin + 20, state='baseline')), encoding='utf-8')
+            self.assertEqual(analyze(directory)['measurement']['frames'], 2)
+            trace.unlink()
+            result = analyze(directory)
+            self.assertEqual(result['measurement']['frames'], 0)
+            self.assertEqual(result['all_recorded']['frames'], 4)
 
     def test_fps_not_mean_of_instant_fps(self):
         result = metrics([{'frame_ms': t} for t in (10, 10, 40, 20)])

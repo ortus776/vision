@@ -93,6 +93,12 @@ void postprocessing() {
     transform.scale_y = 0;
     invalid([&] { (void)postprocess::decode(candidates, transform, spec, {}); }, "invalid transform rejected");
     transform.scale_y = 1;
+    const std::vector<inference::Candidate> outside_first{{{-10,-10,-1,-1}, 1.F, 0}, {{1,1,5,5}, .8F, 0}};
+    for (bool embedded : {false, true}) {
+        spec.output_has_nms = embedded;
+        expect(postprocess::decode(outside_first, transform, spec, settings).size() == 1,
+               "invisible proposals do not consume the visible detection limit");
+    }
     spec.output_has_nms = false;
     const std::vector<inference::Candidate> edge{{{-100,0,100,100}, .9F, 0}, {{0,0,100,100}, .8F, 0}};
     settings.max_detections = 100; settings.nms_iou = .6F;
