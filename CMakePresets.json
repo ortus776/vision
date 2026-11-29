@@ -14,7 +14,9 @@
       "binaryDir": "${sourceDir}/build/windows-msvc",
       "cacheVariables": {
         "BUILD_TESTING": "ON",
-        "CMAKE_CXX_FLAGS_RELEASE": "/O2 /Ob2 /DNDEBUG"
+        "CMAKE_CXX_FLAGS_RELEASE": "/O2 /Ob2 /Oi /Gw /GL /arch:AVX2 /DNDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "/LTCG /INCREMENTAL:NO",
+        "CMAKE_STATIC_LINKER_FLAGS_RELEASE": "/LTCG"
       }
     }
   ],

@@ -30,6 +30,7 @@ struct AppConfig {
     bool trace_frames{false};
     bool live{false};
     bool inference_demo{false};
+    std::filesystem::path image, replay;
     bool synthetic_source{false};
     inference::ModelSpec model;
     inference::PipelineSettings inference;

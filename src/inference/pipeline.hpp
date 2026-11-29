@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include "core/buffer_pool.hpp"
 #include "core/frame.hpp"
 #include "inference/model.hpp"
 
@@ -32,13 +33,15 @@ using Clock = std::function<std::int64_t()>; // Same monotonic origin as Frame::
 // One replaceable pending frame and one result. No FIFO of obsolete images.
 class Pipeline {
 public:
-    Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock);
+    Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock,
+             std::shared_ptr<core::BufferPool> pool = nullptr);
     ~Pipeline();
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
     bool submit(FramePacket packet);
     void invalidate(std::uint64_t generation, bool active);
     [[nodiscard]] std::optional<DetectionResult> latest() const;
+    bool copy_latest_if_changed(std::uint64_t& seen_version, std::optional<DetectionResult>& out) const;
     [[nodiscard]] PipelineStats stats() const;
     void check_error() const;
     void stop(); // Owner thread; requests cancellation, then joins the running model call.
@@ -47,10 +50,12 @@ private:
     std::unique_ptr<Model> model_;
     PipelineSettings settings_;
     Clock clock_;
+    std::shared_ptr<core::BufferPool> pool_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::optional<FramePacket> pending_;
     std::optional<DetectionResult> result_;
+    std::uint64_t result_version_{};
     PipelineStats stats_;
     std::uint64_t generation_{1};
     std::uint64_t revision_{}; // Also invalidates a running call across pause/resume at the same geometry.

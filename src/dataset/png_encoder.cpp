@@ -46,33 +46,27 @@ std::uint32_t crc_update(std::uint32_t crc, std::span<const std::uint8_t> bytes)
     return crc;
 }
 
-std::uint32_t adler32(std::span<const std::uint8_t> bytes) {
-    std::uint32_t a = 1, b = 0;
+void adler32_update(std::uint32_t& a, std::uint32_t& b, std::span<const std::uint8_t> bytes) noexcept {
     // Bound the block length so b cannot overflow before reduction modulo 65521.
     while (!bytes.empty()) {
         const auto length = std::min<std::size_t>(5552, bytes.size());
-        for (const auto byte : bytes.first(length)) { a += byte; b += a; }
-        a %= 65521; b %= 65521;
+        const auto* ptr = bytes.data();
+        for (std::size_t i = 0; i < length; ++i) {
+            a += ptr[i];
+            b += a;
+        }
+        a %= 65521U;
+        b %= 65521U;
         bytes = bytes.subspan(length);
     }
-    return (b << 16) | a;
 }
 
-std::array<std::uint8_t, 4> big_endian(std::uint32_t value) {
-    return {static_cast<std::uint8_t>(value >> 24), static_cast<std::uint8_t>(value >> 16),
-            static_cast<std::uint8_t>(value >> 8), static_cast<std::uint8_t>(value)};
-}
-
-void write_bytes(std::ofstream& out, std::span<const std::uint8_t> bytes) {
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-}
-
-void chunk(std::ofstream& out, std::array<std::uint8_t, 4> type,
-           std::span<const std::uint8_t> bytes) {
-    write_bytes(out, big_endian(static_cast<std::uint32_t>(bytes.size())));
-    write_bytes(out, type);
-    write_bytes(out, bytes);
-    write_bytes(out, big_endian(crc_update(crc_update(0xffffffffU, type), bytes) ^ 0xffffffffU));
+void write_be32(std::uint8_t*& cursor, std::uint32_t value) noexcept {
+    cursor[0] = static_cast<std::uint8_t>(value >> 24);
+    cursor[1] = static_cast<std::uint8_t>(value >> 16);
+    cursor[2] = static_cast<std::uint8_t>(value >> 8);
+    cursor[3] = static_cast<std::uint8_t>(value);
+    cursor += 4;
 }
 } // namespace
 
@@ -90,55 +84,104 @@ void encode_png_stored(const std::filesystem::path& path, core::Size size,
     if (idat_size > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
         throw std::invalid_argument("PNG IDAT exceeds the standard's chunk length limit");
 
-    // Filter byte 0 at the start of every row, then RGBA pixels.
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(raw_size));
+    // Single reusable output buffer eliminates per-frame allocations and the intermediate raw copy.
+    // Layout: 8 (sig) + 25 (IHDR) + 8 (IDAT hdr) + idat_size + 4 (IDAT crc) + 12 (IEND) = 57 + idat_size.
+    const auto total_size = static_cast<std::size_t>(57 + idat_size);
+    thread_local std::vector<std::uint8_t> output;
+    if (output.size() < total_size) output.resize(total_size);
+    auto* cursor = output.data();
+
+    constexpr std::array<std::uint8_t, 8> signature{137,80,78,71,13,10,26,10};
+    std::memcpy(cursor, signature.data(), signature.size());
+    cursor += signature.size();
+
+    // IHDR chunk.
+    write_be32(cursor, 13U);
+    auto* const ihdr_type_start = cursor;
+    cursor[0] = 'I'; cursor[1] = 'H'; cursor[2] = 'D'; cursor[3] = 'R'; cursor += 4;
+    write_be32(cursor, static_cast<std::uint32_t>(size.width));
+    write_be32(cursor, static_cast<std::uint32_t>(size.height));
+    cursor[0] = 8; cursor[1] = 6; cursor[2] = 0; cursor[3] = 0; cursor[4] = 0; // 8-bit RGBA, non-interlaced.
+    cursor += 5;
+    write_be32(cursor, crc_update(0xffffffffU, {ihdr_type_start, 17U}) ^ 0xffffffffU);
+
+    // IDAT chunk header + zlib header.
+    write_be32(cursor, static_cast<std::uint32_t>(idat_size));
+    auto* const idat_type_start = cursor;
+    cursor[0] = 'I'; cursor[1] = 'D'; cursor[2] = 'A'; cursor[3] = 'T'; cursor += 4;
+    cursor[0] = 0x78; cursor[1] = 0x01; cursor += 2;
+
+    // Stream filter byte 0 + BGRA->RGBA pixels directly into stored DEFLATE blocks
+    // while computing Adler32 incrementally in L1 cache.
+    std::uint64_t raw_remaining = raw_size;
+    std::uint16_t block_left = 0;
+    std::uint32_t adler_a = 1, adler_b = 0;
+    const auto ensure_block = [&] {
+        if (block_left != 0) return;
+        const auto length = static_cast<std::uint16_t>(std::min<std::uint64_t>(raw_remaining, 65535U));
+        const auto inverse = static_cast<std::uint16_t>(~length);
+        cursor[0] = static_cast<std::uint8_t>(raw_remaining == length ? 1U : 0U); // BFINAL, BTYPE=00.
+        cursor[1] = static_cast<std::uint8_t>(length);
+        cursor[2] = static_cast<std::uint8_t>(length >> 8);
+        cursor[3] = static_cast<std::uint8_t>(inverse);
+        cursor[4] = static_cast<std::uint8_t>(inverse >> 8);
+        cursor += 5;
+        block_left = length;
+    };
+
     const auto stride = static_cast<std::size_t>(row_bytes);
     for (std::int32_t y = 0; y < size.height; ++y) {
+        ensure_block();
+        *cursor++ = 0;
+        adler_b = (adler_b + adler_a) % 65521U; // Filter byte 0 contributes 0 to a and a to b.
+        --block_left;
+        --raw_remaining;
+
         const auto* input = pixels.data() + static_cast<std::size_t>(y) * stride;
-        auto* output = raw.data() + static_cast<std::size_t>(y) * (stride + 1) + 1;
-        for (std::size_t x = 0; x < stride; x += 4) {
-            output[x] = input[x + 2]; output[x + 1] = input[x + 1];
-            output[x + 2] = input[x]; output[x + 3] = input[x + 3];
+        std::size_t col = 0;
+        while (col < stride) {
+            ensure_block();
+            if ((col & 3U) == 0 && block_left >= 4U) {
+                const auto whole_pixels = std::min<std::size_t>((stride - col) >> 2U, static_cast<std::size_t>(block_left) >> 2U);
+                const auto bytes = whole_pixels << 2U;
+                auto* const dst_start = cursor;
+                const auto* src = input + col;
+                for (std::size_t i = 0; i < bytes; i += 4U) {
+                    dst_start[i] = src[i + 2U];
+                    dst_start[i + 1U] = src[i + 1U];
+                    dst_start[i + 2U] = src[i];
+                    dst_start[i + 3U] = src[i + 3U];
+                }
+                adler32_update(adler_a, adler_b, {dst_start, bytes});
+                cursor += bytes;
+                col += bytes;
+                block_left = static_cast<std::uint16_t>(block_left - bytes);
+                raw_remaining -= bytes;
+            } else {
+                const auto px = col & ~std::size_t{3U};
+                const std::array<std::uint8_t, 4> rgba{input[px + 2U], input[px + 1U], input[px], input[px + 3U]};
+                const auto sub = col & 3U;
+                const auto take = std::min<std::size_t>(4U - sub, block_left);
+                std::memcpy(cursor, rgba.data() + sub, take);
+                adler32_update(adler_a, adler_b, {cursor, take});
+                cursor += take;
+                col += take;
+                block_left = static_cast<std::uint16_t>(block_left - take);
+                raw_remaining -= take;
+            }
         }
     }
 
+    write_be32(cursor, (adler_b << 16) | adler_a);
+    write_be32(cursor, crc_update(0xffffffffU, {idat_type_start, static_cast<std::size_t>(4U + idat_size)}) ^ 0xffffffffU);
+
+    // IEND chunk (constant bytes + precomputed IEEE CRC32).
+    constexpr std::array<std::uint8_t, 12> iend{0,0,0,0,'I','E','N','D',0xae,0x42,0x60,0x82};
+    std::memcpy(cursor, iend.data(), iend.size());
+
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("could not open stored PNG output");
-    constexpr std::array<std::uint8_t, 8> signature{137,80,78,71,13,10,26,10};
-    write_bytes(out, signature);
-    std::array<std::uint8_t, 13> ihdr{};
-    const auto width = big_endian(static_cast<std::uint32_t>(size.width));
-    const auto height = big_endian(static_cast<std::uint32_t>(size.height));
-    std::copy(width.begin(), width.end(), ihdr.begin());
-    std::copy(height.begin(), height.end(), ihdr.begin() + 4);
-    ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA, no interlacing.
-    chunk(out, {'I','H','D','R'}, ihdr);
-
-    // Assemble IDAT so the file receives one large payload write instead of
-    // alternating tiny DEFLATE headers and 64KiB writes for every block.
-    std::vector<std::uint8_t> zlib(static_cast<std::size_t>(idat_size));
-    auto cursor = zlib.data();
-    const auto payload = [&](std::span<const std::uint8_t> bytes) {
-        std::memcpy(cursor, bytes.data(), bytes.size());
-        cursor += bytes.size();
-    };
-    constexpr std::array<std::uint8_t, 2> zlib_header{0x78,0x01};
-    payload(zlib_header);
-    std::span<const std::uint8_t> remaining(raw);
-    while (!remaining.empty()) {
-        const auto length = static_cast<std::uint16_t>(std::min<std::size_t>(remaining.size(), 65535));
-        const auto inverse = static_cast<std::uint16_t>(~length);
-        const std::array<std::uint8_t, 5> header{
-            static_cast<std::uint8_t>(remaining.size() == length ? 1 : 0), // BFINAL, BTYPE=00.
-            static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8),
-            static_cast<std::uint8_t>(inverse), static_cast<std::uint8_t>(inverse >> 8)};
-        payload(header);
-        payload(remaining.first(length));
-        remaining = remaining.subspan(length);
-    }
-    payload(big_endian(adler32(raw)));
-    chunk(out, {'I','D','A','T'}, zlib);
-    chunk(out, {'I','E','N','D'}, {});
+    out.write(reinterpret_cast<const char*>(output.data()), static_cast<std::streamsize>(total_size));
     out.close();
     if (!out) throw std::runtime_error("could not write stored PNG (disk full or unavailable)");
 }

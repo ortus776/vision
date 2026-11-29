@@ -1,5 +1,6 @@
 #include "collection/capture_scheduler.hpp"
 #include "collection/collection_state.hpp"
+#include "core/buffer_pool.hpp"
 #include "dataset/dataset_writer.hpp"
 #include "core/json.hpp"
 #include "core/filesystem.hpp"
@@ -41,8 +42,12 @@ void scheduler_tests() {
     expect(!button.update(true, false) && !button.update(false, false), "holding button creates one burst");
     expect(!button.update(false, true) && button.update(true, false), "release rearms the next click");
     collection::CaptureScheduler s;
+    expect(!s.next_deadline().has_value(), "inactive scheduler has no next deadline");
     s.click(0); expect(s.pending() == 0, "ready ignores clicks");
-    s.set_active(true, 1000, "start"); s.click(5990);
+    s.set_active(true, 1000, "start");
+    expect(s.next_deadline() == 6000, "idle active scheduler reports next periodic timer deadline");
+    s.click(5990);
+    expect(s.next_deadline() == 5990, "queued click earlier than timer moves next deadline");
     auto due = s.take_due(6000);
     expect(due.size() == 2 && due[0].reason == "click" && due[1].reason == "timer",
            "timer and click merge without losing origins");
@@ -186,6 +191,28 @@ void writer_tests() {
            "disk failure stops worker and propagates to caller");
     expect(std::filesystem::file_size(failed.directory() / "frames.jsonl") == 0,
            "failed PNG creates no manifest entry");
+    auto pool = std::make_shared<core::BufferPool>(2);
+    auto b1 = pool->acquire(64);
+    const auto* ptr1 = b1.data();
+    pool->release(std::move(b1));
+    auto b2 = pool->acquire(64);
+    expect(b2.size() == 64 && b2.data() == ptr1, "buffer pool reuses same allocation without resize");
+    pool->release(std::move(b2));
+    dataset::DatasetWriter pooled(root / "pooled-output", 1, "{}", [](const auto& path, auto, const auto&) {
+        std::ofstream out(path, std::ios::binary); out << "encoded";
+    }, false, pool);
+    core::Frame pf = frame();
+    pf.pixels = pool->acquire(16);
+    std::fill(pf.pixels.begin(), pf.pixels.end(), static_cast<std::uint8_t>(255));
+    expect(!pooled.reject_if_full(request), "non-full writer does not reject before capture");
+    expect(pooled.try_enqueue(std::move(pf), request), "pooled writer accepts frame");
+    pooled.finish();
+    pooled.event("{\"type\":\"post_finish_marker\"}");
+    std::ifstream pooled_events(pooled.directory() / "events.jsonl");
+    std::string events_text((std::istreambuf_iterator<char>(pooled_events)), std::istreambuf_iterator<char>());
+    expect(events_text.find("\"writer_accepted\"") != std::string::npos &&
+           events_text.find("\"post_finish_marker\"") != std::string::npos,
+           "async writer flushes queued events before finish and supports post-finish events");
     const auto blocker = root / "file-instead-of-directory";
     { std::ofstream out(blocker); out << 'x'; }
     propagated = false;

@@ -25,10 +25,18 @@ struct Transform {
     std::int32_t padding_left{}, padding_top{};
     float scale_x{}, scale_y{}; // Actual rounded resize dimensions / source dimensions.
 };
+struct ResizeMapCache {
+    core::Size source_size{};
+    core::Size resized_size{};
+    std::vector<std::size_t> x0_offset;
+    std::vector<std::size_t> x1_offset;
+    std::vector<float> wx;
+};
 struct PreparedInput {
     std::vector<float> tensor; // Contiguous RGB float32, NCHW, normalized by 255.
     std::array<std::int64_t, 4> shape{};
     Transform transform;
+    ResizeMapCache resize_cache;
 };
 class Cancelled final : public std::exception {
 public:

@@ -30,38 +30,66 @@ bool visible(const DetectionResult& r, std::uint64_t generation, core::Rect roi,
         r.roi.width == roi.width && r.roi.height == roi.height && now_ms >= r.captured_ms &&
         static_cast<std::uint64_t>(now_ms) - static_cast<std::uint64_t>(r.captured_ms) <= static_cast<std::uint64_t>(ttl_ms);
 }
-Pipeline::Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock)
-    : model_(std::move(model)), settings_(settings), clock_(std::move(clock)) {
+Pipeline::Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock,
+                   std::shared_ptr<core::BufferPool> pool)
+    : model_(std::move(model)), settings_(settings), clock_(std::move(clock)), pool_(std::move(pool)) {
     if (!model_ || !clock_) throw std::invalid_argument("pipeline requires model and clock");
     model_->spec().validate(); settings_.validate();
     worker_ = std::thread([this] { run(); });
 }
 Pipeline::~Pipeline() { stop(); }
 bool Pipeline::submit(FramePacket packet) {
-    std::lock_guard lock(mutex_);
-    if (stopping_ || error_) return false;
-    if (!active_ || packet.frame.generation != generation_) { ++stats_.stale_discarded; return false; }
-    ++stats_.submitted;
-    if (pending_) ++stats_.replaced;
-    pending_ = std::move(packet);
-    wake_.notify_one();
-    return true;
+    std::vector<std::uint8_t> recycled;
+    bool accepted = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || error_) {
+            recycled = std::move(packet.frame.pixels);
+        } else if (!active_ || packet.frame.generation != generation_) {
+            ++stats_.stale_discarded;
+            recycled = std::move(packet.frame.pixels);
+        } else {
+            ++stats_.submitted;
+            if (pending_) {
+                ++stats_.replaced;
+                recycled = std::move(pending_->frame.pixels);
+            }
+            pending_ = std::move(packet);
+            accepted = true;
+            wake_.notify_one();
+        }
+    }
+    if (pool_ && !recycled.empty()) pool_->release(std::move(recycled));
+    return accepted;
 }
 void Pipeline::invalidate(std::uint64_t generation, bool active) {
     std::stop_source running(std::nostopstate);
+    std::vector<std::uint8_t> recycled;
     {
         std::lock_guard lock(mutex_);
         if (generation_ == generation && active_ == active) return;
         generation_ = generation; active_ = active; ++revision_;
-        if (pending_) ++stats_.stale_discarded;
-        pending_.reset(); result_.reset();
+        if (pending_) {
+            ++stats_.stale_discarded;
+            recycled = std::move(pending_->frame.pixels);
+        }
+        pending_.reset();
+        if (result_) { result_.reset(); ++result_version_; }
         running = run_stop_;
     }
+    if (pool_ && !recycled.empty()) pool_->release(std::move(recycled));
     // Callbacks may enter the runtime; never execute them while holding our mutex.
     running.request_stop();
     wake_.notify_one();
 }
 std::optional<DetectionResult> Pipeline::latest() const { std::lock_guard lock(mutex_); return result_; }
+bool Pipeline::copy_latest_if_changed(std::uint64_t& seen_version, std::optional<DetectionResult>& out) const {
+    std::lock_guard lock(mutex_);
+    if (seen_version == result_version_) return false;
+    seen_version = result_version_;
+    out = result_;
+    return true;
+}
 PipelineStats Pipeline::stats() const { std::lock_guard lock(mutex_); return stats_; }
 void Pipeline::check_error() const {
     std::exception_ptr error;
@@ -70,7 +98,16 @@ void Pipeline::check_error() const {
 }
 void Pipeline::stop() {
     std::stop_source running(std::nostopstate);
-    { std::lock_guard lock(mutex_); stopping_ = true; pending_.reset(); result_.reset(); running = run_stop_; }
+    std::vector<std::uint8_t> recycled;
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        if (pending_) recycled = std::move(pending_->frame.pixels);
+        pending_.reset();
+        if (result_) { result_.reset(); ++result_version_; }
+        running = run_stop_;
+    }
+    if (pool_ && !recycled.empty()) pool_->release(std::move(recycled));
     running.request_stop();
     wake_.notify_one();
     if (worker_.joinable()) worker_.join();
@@ -98,6 +135,11 @@ void Pipeline::run() noexcept {
                 run_stop_ = std::stop_source{};
                 stop = run_stop_.get_token();
             }
+            struct RecycleGuard {
+                core::BufferPool* pool;
+                std::vector<std::uint8_t>& pixels;
+                ~RecycleGuard() { if (pool && !pixels.empty()) pool->release(std::move(pixels)); }
+            } recycle_guard{pool_.get(), packet.frame.pixels};
             const auto began = std::chrono::steady_clock::now();
             next = began + period;
             if (!visible({packet.frame_id, packet.frame.generation, packet.frame.roi,
@@ -113,12 +155,15 @@ void Pipeline::run() noexcept {
             std::lock_guard lock(mutex_);
             ++stats_.processed;
             if (!stopping_ && active_ && result.generation == generation_ && revision == revision_ &&
-                visible(result, generation_, result.roi, clock_(), settings_.ttl_ms)) result_ = std::move(result);
-            else ++stats_.stale_discarded;
+                visible(result, generation_, result.roi, clock_(), settings_.ttl_ms)) {
+                result_ = std::move(result);
+                ++result_version_;
+            } else ++stats_.stale_discarded;
         }
     } catch (...) {
         std::lock_guard lock(mutex_);
-        error_ = std::current_exception(); stopping_ = true; pending_.reset(); result_.reset();
+        error_ = std::current_exception(); stopping_ = true; pending_.reset();
+        if (result_) { result_.reset(); ++result_version_; }
     }
 }
 } // namespace pubg_vision::inference

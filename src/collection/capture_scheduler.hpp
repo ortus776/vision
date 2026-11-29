@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,7 @@ public:
     void cancel(Millis now, const std::string& reason);
     void click(Millis now);
     [[nodiscard]] std::vector<Request> take_due(Millis now);
+    [[nodiscard]] std::optional<Millis> next_deadline() const noexcept;
     [[nodiscard]] std::size_t pending() const noexcept { return pending_.size(); }
     [[nodiscard]] bool active() const noexcept { return active_; }
     [[nodiscard]] const SchedulerStats& stats() const noexcept { return stats_; }
@@ -45,7 +48,7 @@ private:
     void skip_timers(std::uint64_t count, Millis now, const char* reason);
     Settings settings_;
     EventSink sink_;
-    std::vector<Request> pending_;
+    std::deque<Request> pending_;
     SchedulerStats stats_;
     bool active_{};
     Millis next_timer_{};

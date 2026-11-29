@@ -44,10 +44,14 @@ void CaptureScheduler::add(Request r, Millis now) {
         log("skipped", r, now, "pending_queue_full");
         return;
     }
-    pending_.push_back(std::move(r));
-    std::stable_sort(pending_.begin(), pending_.end(), [](const auto& a, const auto& b) {
-        return a.planned_ms < b.planned_ms;
-    });
+    const auto pos = std::upper_bound(pending_.begin(), pending_.end(), r.planned_ms,
+        [](Millis planned, const Request& existing) { return planned < existing.planned_ms; });
+    pending_.insert(pos, std::move(r));
+}
+std::optional<Millis> CaptureScheduler::next_deadline() const noexcept {
+    if (!active_) return std::nullopt;
+    if (pending_.empty()) return next_timer_;
+    return (std::min)(pending_.front().planned_ms, next_timer_);
 }
 void CaptureScheduler::set_active(bool active, Millis now, const std::string& reason) {
     if (active == active_) return;
@@ -112,7 +116,7 @@ std::vector<Request> CaptureScheduler::take_due(Millis now) {
     while (!pending_.empty() && now - pending_.front().planned_ms > settings_.max_lateness) {
         ++stats_.expired;
         log("skipped", pending_.front(), now, "late");
-        pending_.erase(pending_.begin());
+        pending_.pop_front();
     }
     if (pending_.empty() || pending_.front().planned_ms > now) return {};
     const auto merge_end = pending_.front().planned_ms + settings_.merge_window;
@@ -121,7 +125,7 @@ std::vector<Request> CaptureScheduler::take_due(Millis now) {
     while (!pending_.empty() && pending_.front().planned_ms <= now &&
            pending_.front().planned_ms <= merge_end) {
         due.push_back(std::move(pending_.front()));
-        pending_.erase(pending_.begin());
+        pending_.pop_front();
     }
     if (due.size() > 1) {
         stats_.merged += due.size() - 1;

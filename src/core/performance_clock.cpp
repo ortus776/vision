@@ -26,4 +26,9 @@ std::int64_t qpc_frequency() noexcept {
     return 1000000000;
 #endif
 }
+void lower_current_thread_priority() noexcept {
+#ifdef _WIN32
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
 }

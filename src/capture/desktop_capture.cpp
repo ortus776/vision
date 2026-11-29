@@ -33,6 +33,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 [[nodiscard]] std::string hresult_text(HRESULT result);
+void check_hr(HRESULT result, const char* operation);
 
 [[nodiscard]] std::string utf8_from_wide(std::wstring_view text) {
     if (text.empty()) {
@@ -57,6 +58,10 @@ class ComApartment {
 public:
     ComApartment() {
         const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (result == RPC_E_CHANGED_MODE) {
+            // Thread already initialized with another apartment model; reuse without uninitializing.
+            return;
+        }
         if (FAILED(result)) {
             throw std::runtime_error("CoInitializeEx failed (" + hresult_text(result) + ")");
         }
@@ -75,6 +80,27 @@ public:
 private:
     bool initialized_{false};
 };
+
+// Reuses one COM apartment and WIC factory per encoder thread.
+// Member declaration order ensures factory is released before CoUninitialize().
+struct ThreadWicFactory {
+    ComApartment com;
+    ComPtr<IWICImagingFactory> factory;
+
+    IWICImagingFactory* get() {
+        if (!factory) {
+            check_hr(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(factory.GetAddressOf())),
+                     "CoCreateInstance(WIC factory)");
+        }
+        return factory.Get();
+    }
+};
+
+IWICImagingFactory* thread_wic_factory() {
+    thread_local ThreadWicFactory cache;
+    return cache.get();
+}
 
 class AcquiredFrame {
 public:
@@ -140,10 +166,7 @@ void save_png(const std::filesystem::path& path,
         throw std::runtime_error("image buffer size cannot be represented by the WIC encoder");
     }
 
-    ComPtr<IWICImagingFactory> factory;
-    check_hr(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                             IID_PPV_ARGS(factory.GetAddressOf())),
-             "CoCreateInstance(WIC factory)");
+    auto* factory = thread_wic_factory();
 
     ComPtr<IWICStream> stream;
     check_hr(factory->CreateStream(stream.GetAddressOf()), "IWICImagingFactory::CreateStream");
@@ -236,7 +259,9 @@ struct SelectedOutput {
     std::uint32_t timeout_ms,
     std::int64_t& source_qpc,
     std::int64_t minimum_present_qpc,
-    bool hold_frame, bool& held, CaptureStats& stats, CaptureTimings& timings) {
+    bool hold_frame, bool& held, bool set_opaque_alpha,
+    std::vector<std::uint8_t>* recycle,
+    CaptureStats& stats, CaptureTimings& timings) {
     using Clock = std::chrono::steady_clock;
     const auto elapsed = [](Clock::time_point begin) {
         return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
@@ -339,17 +364,31 @@ struct SelectedOutput {
     if (mapped.RowPitch < stride) throw std::runtime_error("DXGI RowPitch is smaller than the ROI row");
     source_qpc = frame_info.LastPresentTime.QuadPart;
     const auto buffer_size = stride * static_cast<std::size_t>(roi.height);
-    std::vector<std::uint8_t> pixels(buffer_size);
+    std::vector<std::uint8_t> pixels;
+    if (recycle) pixels = std::move(*recycle);
+    if (pixels.size() != buffer_size) pixels.resize(buffer_size);
     const auto* source_bytes = static_cast<const std::uint8_t*>(mapped.pData);
-    for (std::int32_t row = 0; row < roi.height; ++row) {
-        std::memcpy(pixels.data() + static_cast<std::size_t>(row) * stride,
-                    source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch,
-                    stride);
-    }
-    // Desktop pixels are opaque. The duplication surface does not guarantee a usable
-    // alpha channel, while the PNG encoder interprets zero alpha as transparency.
-    for (std::size_t offset = 3; offset < pixels.size(); offset += 4) {
-        pixels[offset] = 255;
+    if (set_opaque_alpha) {
+        // Desktop pixels are opaque. Fuse alpha=255 into the single row copy pass.
+        const auto width = static_cast<std::size_t>(roi.width);
+        for (std::int32_t row = 0; row < roi.height; ++row) {
+            const auto* src_row = source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch;
+            auto* dst_row = pixels.data() + static_cast<std::size_t>(row) * stride;
+            for (std::size_t x = 0; x < width; ++x) {
+                std::uint32_t px{};
+                std::memcpy(&px, src_row + x * 4U, sizeof(px));
+                px |= 0xFF000000U;
+                std::memcpy(dst_row + x * 4U, &px, sizeof(px));
+            }
+        }
+    } else if (mapped.RowPitch == stride) {
+        std::memcpy(pixels.data(), source_bytes, buffer_size);
+    } else {
+        for (std::int32_t row = 0; row < roi.height; ++row) {
+            std::memcpy(pixels.data() + static_cast<std::size_t>(row) * stride,
+                        source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch,
+                        stride);
+        }
     }
 
     stats.copy_ms += elapsed(copy_start);
@@ -402,17 +441,17 @@ struct DesktopCapture::Impl {
     HWND handle{};
     std::uint64_t generation{};
     std::int64_t minimum_present_qpc{};
-    bool hold_frame{}, held{};
+    bool hold_frame{}, held{}, set_opaque_alpha{true};
     CaptureStats stats;
     CaptureTimings timings;
-    explicit Impl(bool hold) : hold_frame(hold) {}
+    explicit Impl(bool hold, bool opaque_alpha) : hold_frame(hold), set_opaque_alpha(opaque_alpha) {}
     ~Impl() { release_held(); }
     void release_held() noexcept {
         if (held && duplication) (void)duplication->ReleaseFrame();
         held = false;
     }
     bool prepare(HWND target, core::Size roi) {
-        const auto window = platform::windows::inspect_window(target);
+        const auto window = platform::windows::inspect_window_geometry(target);
         const auto absolute_roi = core::centered_rect(window.client_screen, roi);
         const auto native_roi = to_native_rect(absolute_roi);
         const POINT roi_center{
@@ -472,7 +511,8 @@ struct DesktopCapture::Impl {
         return true;
     }
 };
-DesktopCapture::DesktopCapture(bool hold_frame) : impl_(std::make_unique<Impl>(hold_frame)) {}
+DesktopCapture::DesktopCapture(bool hold_frame, bool set_opaque_alpha)
+    : impl_(std::make_unique<Impl>(hold_frame, set_opaque_alpha)) {}
 DesktopCapture::~DesktopCapture() = default;
 bool DesktopCapture::prepare(std::uintptr_t window, core::Size roi) {
     return impl_->prepare(reinterpret_cast<HWND>(window), roi);
@@ -484,14 +524,15 @@ void DesktopCapture::reset() {
 }
 CaptureStats DesktopCapture::stats() const { return impl_->stats; }
 CaptureTimings DesktopCapture::last_timings() const { return impl_->timings; }
-std::optional<core::Frame> DesktopCapture::next(std::uint32_t timeout_ms) {
+std::optional<core::Frame> DesktopCapture::next(std::uint32_t timeout_ms, std::vector<std::uint8_t>* recycle) {
     if (!impl_->duplication) throw std::logic_error("capture source is not prepared");
     std::int64_t source_qpc{};
     ++impl_->stats.calls;
     impl_->timings = {};
     auto pixels = copy_desktop_crop(impl_->duplication.Get(), impl_->device.Get(),
         impl_->context.Get(), impl_->local, impl_->size, impl_->staging, timeout_ms, source_qpc,
-        impl_->minimum_present_qpc, impl_->hold_frame, impl_->held, impl_->stats, impl_->timings);
+        impl_->minimum_present_qpc, impl_->hold_frame, impl_->held, impl_->set_opaque_alpha,
+        recycle, impl_->stats, impl_->timings);
     if (!pixels) { ++impl_->stats.timeouts; return std::nullopt; }
     ++impl_->stats.frames;
     core::Frame frame;
@@ -504,12 +545,10 @@ std::optional<core::Frame> DesktopCapture::next(std::uint32_t timeout_ms) {
 }
 void encode_png(const std::filesystem::path& path, core::Size size,
                 const std::vector<std::uint8_t>& pixels) {
-    ComApartment com;
     save_png(path, size, pixels);
 }
 void encode_png_no_filter(const std::filesystem::path& path, core::Size size,
                           const std::vector<std::uint8_t>& pixels) {
-    ComApartment com;
     save_png(path, size, pixels, true);
 }
 void capture_once(const config::AppConfig& config, const core::Logger& logger) {

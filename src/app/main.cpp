@@ -63,6 +63,14 @@ int main(int argc, char* argv[]) {
 
     const pubg_vision::core::Logger logger(parsed.config.verbose);
     try {
+        if (!parsed.config.image.empty() || !parsed.config.replay.empty()) {
+#ifdef _WIN32
+            pubg_vision::app::offline(parsed.config, logger);
+            return 0;
+#else
+            throw std::runtime_error("offline PNG inference requires Windows");
+#endif
+        }
         if (parsed.config.list_windows) {
             pubg_vision::capture::list_windows();
             return 0;

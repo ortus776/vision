@@ -26,7 +26,7 @@ void capture_once(const config::AppConfig& config, const core::Logger& logger);
 // Thread-affine persistent source. prepare refreshes geometry and reports generation changes.
 class DesktopCapture {
 public:
-    explicit DesktopCapture(bool hold_frame = false);
+    explicit DesktopCapture(bool hold_frame = false, bool set_opaque_alpha = true);
     ~DesktopCapture();
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -34,7 +34,8 @@ public:
     void reset();
     [[nodiscard]] CaptureStats stats() const;
     [[nodiscard]] CaptureTimings last_timings() const;
-    [[nodiscard]] std::optional<core::Frame> next(std::uint32_t timeout_ms = 5);
+    [[nodiscard]] std::optional<core::Frame> next(std::uint32_t timeout_ms = 5,
+                                                  std::vector<std::uint8_t>* recycle = nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

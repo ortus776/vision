@@ -52,7 +52,7 @@ ParseResult parse_arguments(std::span<const std::string_view> args) {
         } else if (arg == "--verbose") {
             result.config.verbose = true;
         } else if (arg == "--roi-width" || arg == "--roi-height" || arg == "--output" ||
-                   arg == "--window-title" || arg == "--periodic-ms" ||
+                   arg == "--image" || arg == "--replay" || arg == "--window-title" || arg == "--periodic-ms" ||
                    arg == "--merge-ms" || arg == "--max-lateness-ms" ||
                    arg == "--max-pending" || arg == "--writer-capacity" ||
                    arg == "--collect-variant" || arg == "--collect-seconds" ||
@@ -79,6 +79,9 @@ ParseResult parse_arguments(std::span<const std::string_view> args) {
                     result.error = "--roi-height must be a positive 32-bit integer";
                     return result;
                 }
+            } else if (arg == "--image" || arg == "--replay") {
+                auto& path = arg == "--image" ? result.config.image : result.config.replay;
+                path = std::filesystem::u8path(value);
             } else if (arg == "--output") {
                 output_explicit = true;
                 result.config.output = std::filesystem::path(std::u8string(
@@ -163,8 +166,9 @@ ParseResult parse_arguments(std::span<const std::string_view> args) {
     }
     if (static_cast<int>(result.config.capture_once) + static_cast<int>(result.config.collect) +
         static_cast<int>(result.config.live) + static_cast<int>(result.config.inference_demo) +
+        static_cast<int>(!result.config.image.empty()) + static_cast<int>(!result.config.replay.empty()) +
         static_cast<int>(result.config.list_windows) > 1) {
-        result.error = "--capture-once, --collect, --live, --inference-demo and --list-windows are mutually exclusive";
+        result.error = "operation modes are mutually exclusive";
     } else if ((result.config.capture_once || result.config.collect || result.config.live) && result.config.window_title.empty()) {
         result.error = "capture requires --window-title; use --list-windows to inspect visible windows";
     } else if (!result.config.window_title.empty() && !result.config.capture_once && !result.config.collect && !result.config.live) {
@@ -172,6 +176,8 @@ ParseResult parse_arguments(std::span<const std::string_view> args) {
     }
 
     if (result.config.inference_demo && !output_explicit) result.config.output = "build/inference-preview";
+    if ((!result.config.image.empty() || !result.config.replay.empty()) && !output_explicit)
+        result.config.output = "build/inference-results";
     return result;
 }
 
@@ -194,6 +200,8 @@ Options:
   --trace-frames        Save asynchronous per-capture/PNG QPC timings for experiment analysis
   --live                Live capture -> mock model -> transparent overlay (F8: pause, F9: stop)
   --inference-demo      Render mock detections on synthetic frames to PNG, without desktop access
+  --image <PNG>         Run offline inference on one PNG (Windows)
+  --replay <directory>  Process a session in frames.jsonl order (Windows)
   --synthetic-source    In --live, generate test frames so overlay also animates on a static window
   --backend <name>      Currently mock; model integration uses inference::Model
   --input-width <px>    Model tensor width (default: 416, max: 2048)

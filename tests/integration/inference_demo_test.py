@@ -98,4 +98,27 @@ with tempfile.TemporaryDirectory(prefix='inference-demo-test-', dir=build) as te
     check(directory.is_relative_to(build.resolve()))
     run(directory / 'box', 'box')
     run(directory / 'point', 'point')
+    session, = (directory / 'box').glob('inference_demo_*')
+    reference = [json.loads(line) for line in (session / 'detections.jsonl').read_text().splitlines()]
+    manifest = session / 'frames.jsonl'
+    manifest.write_text('\n'.join(json.dumps({'frame_id': ident, 'path': record['path']})
+        for ident, record in zip([10, 4, 95], reference)), encoding='utf-8')
+    for mode, source, ids in [('--image', session / reference[0]['path'], [1]),
+                              ('--replay', session, [10, 4, 95])]:
+        output = directory / mode[2:]
+        subprocess.run([str(executable), mode, str(source), '--output', str(output),
+                        '--input-width', '80', '--input-height', '80'], check=True, timeout=15)
+        results, = output.glob('offline_*/detections.jsonl')
+        rows = [json.loads(line) for line in results.read_text(encoding='utf-8').splitlines()]
+        check([row['frame_id'] for row in rows] == ids)
+        for expected, row in zip(reference, rows):
+            check(row['detections'] == expected['detections'] and row['backend'] == 'mock')
+            check(row['processing_ms'] >= row['pipeline_ms'] >= 0)
+    with manifest.open('a', encoding='utf-8') as stream:
+        stream.write('\n{"frame_id":8,"path":"../missing.png"}')
+    output = directory / 'failed'
+    failed = subprocess.run([str(executable), '--replay', str(session), '--output', str(output)],
+                            capture_output=True, timeout=15)
+    check(failed.returncode != 0 and b'frames.jsonl:4' in failed.stdout + failed.stderr)
+    check(not list(output.rglob('detections.jsonl')))
 print('Real mock inference PNGs match box/point coordinates')

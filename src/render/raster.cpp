@@ -1,13 +1,18 @@
 #include "render/raster.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace pubg_vision::render {
-std::vector<std::uint8_t> rasterize(core::Size size, std::span<const inference::Detection> detections, Style style) {
+void rasterize_into(core::Size size, std::span<const inference::Detection> detections,
+                    std::span<std::uint8_t> pixels, Style style, bool clear) {
     if (!size.valid() || static_cast<std::uint64_t>(size.width) * size.height > 16U * 1024U * 1024U)
         throw std::invalid_argument("invalid or excessive raster dimensions");
-    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(size.width) * size.height * 4U, 0);
+    const auto required = static_cast<std::size_t>(size.width) * size.height * 4U;
+    if (pixels.size() != required)
+        throw std::invalid_argument("raster target buffer size does not match dimensions");
+    if (clear) std::memset(pixels.data(), 0, required);
     const auto paint = [&](std::int32_t x, std::int32_t y) {
         if (x < 0 || y < 0 || x >= size.width || y >= size.height) return;
         const auto offset = (static_cast<std::size_t>(y) * size.width + x) * 4U;
@@ -37,6 +42,12 @@ std::vector<std::uint8_t> rasterize(core::Size size, std::span<const inference::
                 }
         }
     }
+}
+std::vector<std::uint8_t> rasterize(core::Size size, std::span<const inference::Detection> detections, Style style) {
+    if (!size.valid() || static_cast<std::uint64_t>(size.width) * size.height > 16U * 1024U * 1024U)
+        throw std::invalid_argument("invalid or excessive raster dimensions");
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(size.width) * size.height * 4U, 0);
+    rasterize_into(size, detections, pixels, style, false);
     return pixels;
 }
 void composite(core::Frame& frame, std::span<const std::uint8_t> surface) {

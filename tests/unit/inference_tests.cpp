@@ -71,6 +71,19 @@ void preprocessing() {
     const auto result = postprocess::decode(boxes, input.transform, spec, {});
     expect(result.size() == 1 && near(result[0].box.left, 1) && near(result[0].box.top, 1) &&
         near(result[0].box.right, 3) && near(result[0].box.bottom, 2), "inverse mapping uses actual scales");
+    frame.size = {4, 4};
+    frame.pixels.resize(4U * 4U * 4U);
+    for (std::size_t i = 0; i < 16; ++i) {
+        frame.pixels[i * 4U] = static_cast<std::uint8_t>(i * 10);
+        frame.pixels[i * 4U + 1U] = static_cast<std::uint8_t>(i * 5 + 1);
+        frame.pixels[i * 4U + 2U] = static_cast<std::uint8_t>(255 - i * 8);
+        frame.pixels[i * 4U + 3U] = 0; // Unset alpha must not affect RGB planes.
+    }
+    preprocess::prepare(frame, spec, input);
+    expect(near(input.tensor[0], 255.F / 255.F) && near(input.tensor[16], 1.F / 255.F) &&
+           near(input.tensor[32], 0.F / 255.F) && near(input.tensor[15], (255.F - 120.F) / 255.F) &&
+           near(input.tensor[32 + 15], 150.F / 255.F),
+           "1:1 fast-path maps BGRA directly to RGB NCHW ignoring alpha");
     spec.input_size.width = 0;
     invalid([&] { preprocess::prepare(frame, spec, input); }, "invalid model input rejected");
 }
@@ -116,6 +129,9 @@ void rendering_and_mock() {
     const auto raster = render::rasterize({10,10}, boxes);
     const auto alpha = [&](std::int32_t x, std::int32_t y) { return raster[(static_cast<std::size_t>(y)*10+x)*4+3]; };
     expect(alpha(2,2) == 255 && alpha(5,5) == 0 && alpha(0,0) == 0, "box stroke is opaque and interior/background transparent");
+    std::vector<std::uint8_t> target_buf(10U * 10U * 4U, 99);
+    render::rasterize_into({10,10}, boxes, target_buf, render::Style::box, true);
+    expect(target_buf == raster, "rasterize_into with clear=true matches rasterize output");
     const auto point = render::rasterize({10,10}, boxes, render::Style::point);
     expect(point[(5U*10+5)*4+3] == 255 && point[3] == 0, "point mode marks only the center neighborhood");
     core::Frame bad; bad.size = {1,1}; bad.pixels.resize(3);

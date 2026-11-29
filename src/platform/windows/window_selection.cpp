@@ -142,6 +142,32 @@ WindowInfo inspect_window(HWND handle) {
     return std::move(windows.front());
 }
 
+WindowGeometry inspect_window_geometry(HWND handle) {
+    if (!IsWindow(handle)) throw std::runtime_error("selected window no longer exists");
+    if (!IsWindowVisible(handle) || IsIconic(handle) || GetWindow(handle, GW_OWNER) != nullptr)
+        throw std::runtime_error("selected window is minimized or unavailable");
+    RECT client{};
+    if (!GetClientRect(handle, &client) || client.right <= client.left || client.bottom <= client.top)
+        throw std::runtime_error("selected window is minimized or unavailable");
+    POINT top_left{client.left, client.top};
+    POINT bottom_right{client.right, client.bottom};
+    if (!ClientToScreen(handle, &top_left) || !ClientToScreen(handle, &bottom_right))
+        throw std::runtime_error("selected window is minimized or unavailable");
+    const core::Rect client_screen{
+        top_left.x,
+        top_left.y,
+        bottom_right.x - top_left.x,
+        bottom_right.y - top_left.y,
+    };
+    if (!client_screen.valid())
+        throw std::runtime_error("selected window is minimized or unavailable");
+    return WindowGeometry{
+        handle,
+        client_screen,
+        MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST),
+    };
+}
+
 std::wstring wide_from_utf8(std::string_view text) {
     if (text.empty()) return {};
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),

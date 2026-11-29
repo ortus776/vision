@@ -2,13 +2,16 @@
 #include "capture/desktop_capture.hpp"
 #include "collection/capture_scheduler.hpp"
 #include "collection/collection_state.hpp"
+#include "core/buffer_pool.hpp"
 #include "core/json.hpp"
 #include "core/performance_clock.hpp"
 #include "dataset/dataset_writer.hpp"
 #include "dataset/png_encoder.hpp"
 #include "input/windows_input.hpp"
 #include "platform/windows/window_selection.hpp"
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -52,7 +55,10 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
     dataset::PngEncoder encoder = capture::encode_png;
     if (variant == "png-none") encoder = capture::encode_png_no_filter;
     else if (variant == "png-store") encoder = dataset::encode_png_stored;
-    dataset::DatasetWriter writer(config.output, config.writer_capacity, metadata.str(), std::move(encoder), config.trace_frames);
+    auto pool = std::make_shared<core::BufferPool>(config.writer_capacity + 2U);
+    const auto frame_bytes = static_cast<std::size_t>(config.roi.width) * config.roi.height * 4U;
+    dataset::DatasetWriter writer(config.output, config.writer_capacity, metadata.str(),
+                                  std::move(encoder), config.trace_frames, pool);
     const auto trace_point = [&](const char* type, const std::string& detail) {
         if (config.trace_frames) writer.trace_event("{\"type\":" + core::json_string(type) +
             ",\"qpc\":" + std::to_string(core::qpc_ticks()) + ",\"at_ms\":" + std::to_string(now()) + detail + '}');
@@ -149,16 +155,27 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
     };
     try {
         report_state(GetForegroundWindow() == selected.handle);
+        const collection::Millis stop_at = config.collect_seconds > 0
+            ? static_cast<collection::Millis>(config.collect_seconds) * 1000
+            : (std::numeric_limits<collection::Millis>::max)();
+        collection::Millis next_work_at = 0;
         while (!stopping) {
-            ++iterations;
-            writer.check_error();
             const auto pump_start = steady_clock::now();
             input.pump();
             pump_ms += duration<double, std::milli>(steady_clock::now() - pump_start).count();
+            const auto loop_now = now();
+            // Skip redundant polling when woken solely by mouse movement (no clicks/hotkeys and no due work).
+            if (!legacy && !input.has_events() && in_flight.empty() && loop_now < next_work_at) {
+                const auto wait_ms = static_cast<DWORD>(std::clamp<collection::Millis>(next_work_at - loop_now, 1, 100));
+                MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
+            ++iterations;
+            writer.check_error();
             // Legacy keeps its original polling/resource lifetime for an A/B comparison.
             // Other variants only open DXGI while enabled and focused, and probe at 10Hz.
-            if ((legacy || now() >= probe_at) && (ready || now() >= retry_at)) {
-                probe_at = now() + 100;
+            if ((legacy || loop_now >= probe_at) && (ready || loop_now >= retry_at)) {
+                probe_at = loop_now + 100;
                 bool changed = false;
                 std::string failure;
                 try {
@@ -167,7 +184,7 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                         input.set_target(selected.handle);
                     }
                     if (input_only) {
-                        (void)windows::inspect_window(selected.handle);
+                        (void)windows::inspect_window_geometry(selected.handle);
                         ready = true;
                     } else if (legacy || (enabled && GetForegroundWindow() == selected.handle)) {
                         changed = timed_prepare();
@@ -225,6 +242,8 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                         cancel_flight("diagnostic_input_only", "skipped");
                     } else if (now() - in_flight.front().planned_ms > c.max_lateness) {
                         cancel_flight("capture_timeout_or_late", "skipped");
+                    } else if (!capture_only && writer.reject_if_full(in_flight)) {
+                        in_flight.clear();
                     } else {
                         std::optional<core::Frame> frame;
                         std::string failure;
@@ -234,13 +253,16 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                             if (!changed) {
                                 const auto capture_start = steady_clock::now();
                                 const auto capture_start_qpc = core::qpc_ticks();
-                                try { frame = source.next(5); }
+                                auto buffer = pool->acquire(frame_bytes);
+                                try { frame = source.next(5, &buffer); }
                                 catch (...) {
+                                    if (!buffer.empty()) pool->release(std::move(buffer));
                                     if (config.trace_frames) writer.trace_event("{\"type\":\"span\",\"stage\":\"capture\",\"outcome\":\"error\",\"start_qpc\":" +
                                         std::to_string(capture_start_qpc) + ",\"end_qpc\":" + std::to_string(core::qpc_ticks()) +
                                         ",\"requests\":" + collection::requests_json(in_flight) + '}');
                                     throw;
                                 }
+                                if (!buffer.empty()) pool->release(std::move(buffer));
                                 const auto capture_end_qpc = core::qpc_ticks();
                                 if (frame) frame->capture_end_qpc = capture_end_qpc;
                                 if (config.trace_frames) {
@@ -261,16 +283,22 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                             }
                             if (frame) changed = timed_prepare();
                         } catch (const std::exception& ex) { failure = ex.what(); }
-                        if (!failure.empty()) recover(failure);
-                        else if (changed || GetForegroundWindow() != selected.handle) {
+                        if (!failure.empty()) {
+                            if (frame) pool->release(std::move(frame->pixels));
+                            recover(failure);
+                        } else if (changed || GetForegroundWindow() != selected.handle) {
+                            if (frame) pool->release(std::move(frame->pixels));
                             cancel_flight(changed ? "source_changed" : "focus");
                             scheduler.cancel(now(), changed ? "source_changed" : "focus");
                         } else if (frame) {
                             frame->captured_ms = now();
-                            if (frame->captured_ms - in_flight.front().planned_ms > c.max_lateness)
+                            if (frame->captured_ms - in_flight.front().planned_ms > c.max_lateness) {
+                                pool->release(std::move(frame->pixels));
                                 cancel_flight("capture_late", "skipped");
-                            else if (capture_only) cancel_flight("diagnostic_capture_only", "skipped");
-                            else {
+                            } else if (capture_only) {
+                                pool->release(std::move(frame->pixels));
+                                cancel_flight("diagnostic_capture_only", "skipped");
+                            } else {
                                 writer.try_enqueue(std::move(*frame), std::move(in_flight));
                                 in_flight.clear();
                             }
@@ -278,12 +306,27 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                     }
                 }
             }
-            if (now() >= performance_at) {
+            const auto after_now = now();
+            if (after_now >= performance_at) {
                 performance();
-                performance_at = now() + 5000;
+                performance_at = after_now + 5000;
             }
-            // Wait wakes for Raw Input/hotkeys and caps polling latency at 5ms.
-            MsgWaitForMultipleObjectsEx(0, nullptr, 5, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            DWORD wait_ms = 5;
+            if (!legacy) {
+                next_work_at = (std::min)(performance_at, stop_at);
+                if (ready) next_work_at = (std::min)(next_work_at, probe_at);
+                else next_work_at = (std::min)(next_work_at, (std::max)(probe_at, retry_at));
+                if (const auto deadline = scheduler.next_deadline())
+                    next_work_at = (std::min)(next_work_at, *deadline);
+                if (!in_flight.empty()) {
+                    wait_ms = 5;
+                } else {
+                    const auto delta = next_work_at - after_now;
+                    wait_ms = static_cast<DWORD>(std::clamp<collection::Millis>(delta, 1, 100));
+                }
+            }
+            // Wait wakes immediately for Raw Input/hotkeys and sleeps until the next scheduled deadline.
+            MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
         scheduler.set_active(false, now(), "stop");
         cancel_flight("stop");
