@@ -3,21 +3,30 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <sstream>
 
 namespace pubg_vision::collection {
 std::string requests_json(const std::vector<Request>& requests) {
-    std::ostringstream out;
-    out << '[';
+    std::string out;
+    out.reserve(2U + requests.size() * 96U);
+    out.push_back('[');
     bool first = true;
     for (const auto& r : requests) {
-        if (!first) out << ',';
+        if (!first) out.push_back(',');
         first = false;
-        out << "{\"event_id\":" << r.event_id << ",\"burst_id\":" << r.burst_id
-            << ",\"burst_index\":" << r.burst_index << ",\"planned_ms\":" << r.planned_ms
-            << ",\"reason\":" << core::json_string(r.reason) << '}';
+        out += "{\"event_id\":";
+        core::append_json_int(out, r.event_id);
+        out += ",\"burst_id\":";
+        core::append_json_int(out, r.burst_id);
+        out += ",\"burst_index\":";
+        core::append_json_int(out, r.burst_index);
+        out += ",\"planned_ms\":";
+        core::append_json_int(out, r.planned_ms);
+        out += ",\"reason\":";
+        core::append_json_string(out, r.reason);
+        out.push_back('}');
     }
-    return out.str() + ']';
+    out.push_back(']');
+    return out;
 }
 CaptureScheduler::CaptureScheduler(Settings settings, EventSink sink)
     : settings_(std::move(settings)), sink_(std::move(sink)) {

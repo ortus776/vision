@@ -1,4 +1,5 @@
 #include "dataset/trace_writer.hpp"
+#include "core/performance_clock.hpp"
 #include <stdexcept>
 namespace pubg_vision::dataset {
 TraceWriter::TraceWriter(const std::filesystem::path& path, std::size_t capacity)
@@ -23,6 +24,7 @@ void TraceWriter::finish() {
     wake_.notify_all(); if (worker_.joinable()) worker_.join(); check_error();
 }
 void TraceWriter::run() noexcept {
+    core::lower_current_thread_priority();
     try {
         for (;;) {
             std::deque<std::string> batch;

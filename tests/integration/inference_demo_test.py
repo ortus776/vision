@@ -119,6 +119,21 @@ with tempfile.TemporaryDirectory(prefix='inference-demo-test-', dir=build) as te
     output = directory / 'failed'
     failed = subprocess.run([str(executable), '--replay', str(session), '--output', str(output)],
                             capture_output=True, timeout=15)
-    check(failed.returncode != 0 and b'frames.jsonl:4' in failed.stdout + failed.stderr)
+    check(failed.returncode == 1 and b'frames.jsonl:4' in failed.stdout + failed.stderr)
     check(not list(output.rglob('detections.jsonl')))
+
+    # Regression: malformed JSON and non-PNG input must exit cleanly with code 1 (never std::terminate).
+    bad_json_session = directory / 'bad_json_session'
+    bad_json_session.mkdir()
+    (bad_json_session / 'frames.jsonl').write_text('{"frame_id": 1, broken\n', encoding='utf-8')
+    bad_json = subprocess.run([str(executable), '--replay', str(bad_json_session), '--output', str(directory / 'bad_json_out')],
+                              capture_output=True, timeout=15)
+    check(bad_json.returncode == 1 and b'frames.jsonl:1' in bad_json.stdout + bad_json.stderr,
+          f'malformed JSON must report line error cleanly, got rc={bad_json.returncode}')
+
+    corrupt_png = directory / 'corrupt.png'
+    corrupt_png.write_bytes(b'not a valid png file')
+    bad_img = subprocess.run([str(executable), '--image', str(corrupt_png), '--output', str(directory / 'bad_img_out')],
+                             capture_output=True, timeout=15)
+    check(bad_img.returncode == 1, f'corrupt PNG must exit cleanly with code 1, got rc={bad_img.returncode}')
 print('Real mock inference PNGs match box/point coordinates')

@@ -123,7 +123,13 @@ void DatasetWriter::finish() {
     { std::scoped_lock lock(mutex_); closing_ = true; }
     wake_.notify_all();
     if (worker_.joinable()) worker_.join();
-    { std::scoped_lock lock(mutex_); worker_stopped_ = true; }
+    std::deque<std::string> leftover;
+    {
+        std::scoped_lock lock(mutex_);
+        worker_stopped_ = true;
+        leftover.swap(pending_events_);
+    }
+    if (!leftover.empty()) flush_events_direct(leftover);
     if (trace_) trace_->finish();
     check_error();
 }
@@ -141,7 +147,7 @@ double DatasetWriter::write(const Job& job) {
     const auto encode_end_qpc = core::qpc_ticks();
     const auto encode_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - encode_start).count();
-    std::filesystem::rename(temp, final_path);
+    core::atomic_rename(temp, final_path);
     const auto& f = job.frame;
     std::ostringstream line;
     line << "{\"session_id\":" << core::json_string(session_id_) << ",\"frame_id\":" << job.id
@@ -182,6 +188,7 @@ void DatasetWriter::run() noexcept {
                 stats_.failed += queue_.size();
                 queue_.clear();
                 pending_events_.clear();
+                worker_stopped_ = true;
                 return;
             }
             if (!pending_events_.empty()) events_batch.swap(pending_events_);
@@ -189,6 +196,7 @@ void DatasetWriter::run() noexcept {
                 job.emplace(std::move(queue_.front()));
                 queue_.pop_front();
             } else if (closing_ && events_batch.empty()) {
+                worker_stopped_ = true;
                 return;
             }
         }
@@ -231,6 +239,7 @@ void DatasetWriter::run() noexcept {
                 }
                 stats_.failed += queue_.size();
                 queue_.clear();
+                worker_stopped_ = true;
             }
             for (auto& buf : dropped_buffers) pool_->release(std::move(buf));
             // Best effort diagnostics: the failed disk itself may prevent journaling.

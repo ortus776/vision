@@ -1,7 +1,5 @@
 #include "render/windows_overlay.hpp"
 #include <windows.h>
-#include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -9,14 +7,6 @@
 namespace pubg_vision::render {
 namespace {
 constexpr wchar_t overlay_class[] = L"PubgVisionDetectionOverlay";
-struct DirtyRect { std::int32_t left{}, top{}, right{}, bottom{}; };
-LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept {
-    if (message == WM_NCHITTEST) return HTTRANSPARENT;
-    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
-    return DefWindowProcW(window, message, wp, lp);
-}
 void check(bool success, const char* action) {
     if (!success) throw std::runtime_error(std::string(action) + " (Win32 error " + std::to_string(GetLastError()) + ")");
 }
@@ -29,7 +19,23 @@ struct WindowsOverlay::Impl {
     void* bits{};
     core::Size size;
     bool visible{};
-    std::vector<DirtyRect> dirty;
+    std::vector<core::Rect> dirty;
+    static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept {
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        if (message == WM_NCHITTEST) return HTTRANSPARENT;
+        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_CLOSE) {
+            if (auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA)))
+                self->visible = false;
+            ShowWindow(window, SW_HIDE);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wp, lp);
+    }
     ~Impl() {
         if (window) DestroyWindow(window);
         release_bitmap();
@@ -60,48 +66,21 @@ struct WindowsOverlay::Impl {
         auto* bytes = static_cast<std::uint8_t*>(bits);
         const auto stride = static_cast<std::size_t>(size.width) * 4U;
         for (const auto& r : dirty) {
-            const auto row_bytes = static_cast<std::size_t>(r.right - r.left) * 4U;
+            const auto row_bytes = static_cast<std::size_t>(r.width) * 4U;
             const auto x_offset = static_cast<std::size_t>(r.left) * 4U;
-            for (std::int32_t y = r.top; y < r.bottom; ++y)
+            const auto bottom = r.top + r.height;
+            for (std::int32_t y = r.top; y < bottom; ++y)
                 std::memset(bytes + static_cast<std::size_t>(y) * stride + x_offset, 0, row_bytes);
         }
         dirty.clear();
     }
-    void record_dirty(core::Size dims, std::span<const inference::Detection> detections, Style style) {
-        dirty.clear();
-        for (const auto& d : detections) {
-            const auto b = d.box;
-            if (!std::isfinite(b.left) || !std::isfinite(b.top) || !std::isfinite(b.right) ||
-                !std::isfinite(b.bottom) || b.right <= b.left || b.bottom <= b.top) continue;
-            const auto left = static_cast<std::int32_t>(std::floor(std::clamp(b.left, 0.F, static_cast<float>(dims.width))));
-            const auto top = static_cast<std::int32_t>(std::floor(std::clamp(b.top, 0.F, static_cast<float>(dims.height))));
-            const auto right = static_cast<std::int32_t>(std::ceil(std::clamp(b.right, 0.F, static_cast<float>(dims.width))));
-            const auto bottom = static_cast<std::int32_t>(std::ceil(std::clamp(b.bottom, 0.F, static_cast<float>(dims.height))));
-            if (right <= left || bottom <= top) continue;
-            if (style == Style::point) {
-                const auto cx = left + (right - left) / 2, cy = top + (bottom - top) / 2;
-                const auto rl = std::clamp(cx - 3, 0, dims.width);
-                const auto rt = std::clamp(cy - 3, 0, dims.height);
-                const auto rr = std::clamp(cx + 4, 0, dims.width);
-                const auto rb = std::clamp(cy + 4, 0, dims.height);
-                if (rr > rl && rb > rt) dirty.push_back({rl, rt, rr, rb});
-            } else {
-                const auto h_stroke = (std::min)(2, bottom - top);
-                const auto v_stroke = (std::min)(2, right - left);
-                dirty.push_back({left, top, right, top + h_stroke});
-                if (bottom - h_stroke > top) dirty.push_back({left, bottom - h_stroke, right, bottom});
-                dirty.push_back({left, top, left + v_stroke, bottom});
-                if (right - v_stroke > left) dirty.push_back({right - v_stroke, top, right, bottom});
-            }
-        }
-    }
 };
 WindowsOverlay::WindowsOverlay() : impl_(std::make_unique<Impl>()) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc = procedure; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = overlay_class;
+    wc.lpfnWndProc = Impl::procedure; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = overlay_class;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) check(false, "RegisterClassW");
     impl_->window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        overlay_class, L"PUBG Vision mock overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+        overlay_class, L"PUBG Vision mock overlay", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, impl_.get());
     check(impl_->window != nullptr, "CreateWindowExW overlay");
     // Require capture exclusion instead of silently feeding the drawn boxes back to the model.
     check(SetWindowDisplayAffinity(impl_->window, WDA_EXCLUDEFROMCAPTURE) != FALSE,
@@ -121,8 +100,7 @@ void WindowsOverlay::show(const inference::DetectionResult& result, Style style)
     const auto bytes = static_cast<std::size_t>(size.width) * size.height * 4U;
     rasterize_into(size, result.detections,
                    std::span<std::uint8_t>(static_cast<std::uint8_t*>(impl_->bits), bytes),
-                   style, false);
-    impl_->record_dirty(size, result.detections, style);
+                   style, false, &impl_->dirty);
     POINT position{result.roi.left, result.roi.top}, origin{};
     SIZE dimensions{size.width, size.height};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};

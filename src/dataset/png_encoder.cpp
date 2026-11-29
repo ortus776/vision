@@ -8,6 +8,14 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#if defined(__AVX2__) || defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace pubg_vision::dataset {
 namespace {
@@ -27,9 +35,8 @@ constexpr auto crc_table = [] {
     return table;
 }();
 
-std::uint32_t crc_update(std::uint32_t crc, std::span<const std::uint8_t> bytes) {
-    // PNG uses IEEE CRC32, not the CRC32C polynomial in SSE4.2's CRC instruction.
-    // Eight independent table lookups avoid a dependency chain for every byte.
+std::uint32_t crc_update_slice8(std::uint32_t crc, std::span<const std::uint8_t> bytes) noexcept {
+    // Fallback: eight independent table lookups avoid a per-byte dependency chain.
     if constexpr (std::endian::native == std::endian::little) {
         while (bytes.size() >= 8) {
             std::uint64_t word{};
@@ -46,8 +53,85 @@ std::uint32_t crc_update(std::uint32_t crc, std::span<const std::uint8_t> bytes)
     return crc;
 }
 
-void adler32_update(std::uint32_t& a, std::uint32_t& b, std::span<const std::uint8_t> bytes) noexcept {
-    // Bound the block length so b cannot overflow before reduction modulo 65521.
+#if defined(__AVX2__)
+bool cpu_has_pclmulqdq() noexcept {
+    static const bool supported = [] {
+        int info[4]{};
+#ifdef _MSC_VER
+        __cpuid(info, 1);
+#else
+        __cpuid(1, info[0], info[1], info[2], info[3]);
+#endif
+        return (info[2] & (1 << 1)) != 0;
+    }();
+    return supported;
+}
+
+// Hardware-accelerated reflected IEEE 802.3 CRC32 using 4-way PCLMULQDQ folding
+// and Barrett reduction (Intel "Fast CRC Computation for Generic Polynomials").
+std::uint32_t crc_update_pclmul(std::uint32_t crc, std::span<const std::uint8_t> bytes) noexcept {
+    const auto* ptr = bytes.data();
+    std::size_t n = bytes.size();
+    if (n < 64U) return crc_update_slice8(crc, bytes);
+
+    const __m128i k1k2 = _mm_set_epi64x(0x1c6e41596LL, 0x154442bd4LL);
+    const __m128i k3k4 = _mm_set_epi64x(0x0ccaa009eLL, 0x1751997d0LL);
+    const __m128i k5k6 = _mm_set_epi64x(0x163cd6124LL, 0x0ccaa009eLL);
+    const __m128i poly_mu = _mm_set_epi64x(0x1f7011641LL, 0x1db710641LL);
+    const __m128i mask32 = _mm_set_epi32(0, 0, 0, -1);
+
+    const auto fold = [](__m128i v, __m128i k, __m128i next) noexcept {
+        return _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(v, k, 0x00),
+                                           _mm_clmulepi64_si128(v, k, 0x11)), next);
+    };
+
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)),
+                               _mm_cvtsi32_si128(static_cast<int>(crc)));
+    __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 16));
+    __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 32));
+    __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 48));
+    ptr += 64;
+    n -= 64;
+
+    while (n >= 64U) {
+        x0 = fold(x0, k1k2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+        x1 = fold(x1, k1k2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 16)));
+        x2 = fold(x2, k1k2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 32)));
+        x3 = fold(x3, k1k2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 48)));
+        ptr += 64;
+        n -= 64;
+    }
+
+    // Fold 4 lanes -> 1 lane (128-bit steps).
+    x1 = fold(x0, k3k4, x1);
+    x2 = fold(x1, k3k4, x2);
+    __m128i x = fold(x2, k3k4, x3);
+
+    while (n >= 16U) {
+        x = fold(x, k3k4, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+        ptr += 16;
+        n -= 16;
+    }
+
+    // Fold 128 bits -> 64 bits -> 32-bit Barrett reduction.
+    const __m128i t = _mm_xor_si128(_mm_clmulepi64_si128(x, k3k4, 0x10), _mm_srli_si128(x, 8));
+    const __m128i u = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(t, mask32), k5k6, 0x10),
+                                    _mm_srli_si128(t, 4));
+    const __m128i q = _mm_and_si128(_mm_clmulepi64_si128(_mm_and_si128(u, mask32), poly_mu, 0x10), mask32);
+    const __m128i r = _mm_xor_si128(_mm_clmulepi64_si128(q, poly_mu, 0x00), u);
+    const auto reduced = static_cast<std::uint32_t>(_mm_extract_epi32(r, 1));
+    return n > 0 ? crc_update_slice8(reduced, {ptr, n}) : reduced;
+}
+#endif
+
+std::uint32_t crc_update(std::uint32_t crc, std::span<const std::uint8_t> bytes) noexcept {
+#if defined(__AVX2__)
+    if (bytes.size() >= 64U && cpu_has_pclmulqdq()) return crc_update_pclmul(crc, bytes);
+#endif
+    return crc_update_slice8(crc, bytes);
+}
+
+void adler32_update_scalar(std::uint32_t& a, std::uint32_t& b, std::span<const std::uint8_t> bytes) noexcept {
     while (!bytes.empty()) {
         const auto length = std::min<std::size_t>(5552, bytes.size());
         const auto* ptr = bytes.data();
@@ -59,6 +143,70 @@ void adler32_update(std::uint32_t& a, std::uint32_t& b, std::span<const std::uin
         b %= 65521U;
         bytes = bytes.subspan(length);
     }
+}
+
+#if defined(__AVX2__)
+std::uint32_t hsum_epi32(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i sum = _mm_add_epi32(lo, hi);
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    return static_cast<std::uint32_t>(_mm_cvtsi128_si32(sum));
+}
+
+// Fused AVX2 BGRA->RGBA shuffle (VPSHUFB) + 32-byte/iter Adler-32 (VPSADBW + VPMADDUBSW).
+// Keeps RGBA pixels hot in YMM registers with zero reload for Adler-32.
+void swap_bgra_to_rgba_and_adler32(const std::uint8_t* src, std::uint8_t* dst, std::size_t bytes,
+                                   std::uint32_t& a, std::uint32_t& b) noexcept {
+    const __m256i shuffle_mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i weights = _mm256_setr_epi8(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    std::size_t pos = 0;
+    // Cap each block at 3840 bytes (120 * 32) so 32-bit lane accumulators never overflow.
+    while (pos + 32U <= bytes) {
+        const std::size_t chunk_bytes = std::min<std::size_t>(3840U, (bytes - pos) & ~std::size_t{31U});
+        __m256i vs1 = _mm256_setr_epi32(static_cast<int>(a), 0, 0, 0, 0, 0, 0, 0);
+        __m256i vs2 = _mm256_setr_epi32(static_cast<int>(b), 0, 0, 0, 0, 0, 0, 0);
+        __m256i vs1_0 = zero;
+
+        const std::size_t end = pos + chunk_bytes;
+        for (; pos < end; pos += 32U) {
+            const __m256i bgra = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
+            const __m256i rgba = _mm256_shuffle_epi8(bgra, shuffle_mask);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), rgba);
+
+            vs1_0 = _mm256_add_epi32(vs1_0, vs1);
+            vs1 = _mm256_add_epi32(vs1, _mm256_sad_epu8(rgba, zero));
+            const __m256i prod16 = _mm256_maddubs_epi16(rgba, weights);
+            vs2 = _mm256_add_epi32(vs2, _mm256_madd_epi16(prod16, ones16));
+        }
+
+        vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(vs1_0, 5));
+        a = hsum_epi32(vs1) % 65521U;
+        b = hsum_epi32(vs2) % 65521U;
+    }
+
+    if (pos < bytes) {
+        for (std::size_t i = pos; i < bytes; i += 4U) {
+            dst[i] = src[i + 2U];
+            dst[i + 1U] = src[i + 1U];
+            dst[i + 2U] = src[i];
+            dst[i + 3U] = src[i + 3U];
+        }
+        adler32_update_scalar(a, b, {dst + pos, bytes - pos});
+    }
+}
+#endif
+
+void adler32_update(std::uint32_t& a, std::uint32_t& b, std::span<const std::uint8_t> bytes) noexcept {
+    adler32_update_scalar(a, b, bytes);
 }
 
 void write_be32(std::uint8_t*& cursor, std::uint32_t value) noexcept {
@@ -146,6 +294,9 @@ void encode_png_stored(const std::filesystem::path& path, core::Size size,
                 const auto bytes = whole_pixels << 2U;
                 auto* const dst_start = cursor;
                 const auto* src = input + col;
+#if defined(__AVX2__)
+                swap_bgra_to_rgba_and_adler32(src, dst_start, bytes, adler_a, adler_b);
+#else
                 for (std::size_t i = 0; i < bytes; i += 4U) {
                     dst_start[i] = src[i + 2U];
                     dst_start[i + 1U] = src[i + 1U];
@@ -153,6 +304,7 @@ void encode_png_stored(const std::filesystem::path& path, core::Size size,
                     dst_start[i + 3U] = src[i + 3U];
                 }
                 adler32_update(adler_a, adler_b, {dst_start, bytes});
+#endif
                 cursor += bytes;
                 col += bytes;
                 block_left = static_cast<std::uint16_t>(block_left - bytes);

@@ -29,7 +29,7 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
     const auto start = steady_clock::now();
     const auto start_qpc = core::qpc_ticks();
     const auto now = [&] { return duration_cast<milliseconds>(steady_clock::now() - start).count(); };
-    LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+    const auto qpc_frequency = core::qpc_frequency();
     const auto& c = config.collection;
     const auto& variant = config.collect_variant;
     const bool legacy = variant == "legacy";
@@ -42,7 +42,7 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
         << ",\"window_handle\":" << reinterpret_cast<std::uintptr_t>(selected.handle)
         << ",\"client_width\":" << selected.client_screen.width
         << ",\"client_height\":" << selected.client_screen.height
-        << ",\"qpc_frequency\":" << frequency.QuadPart
+        << ",\"qpc_frequency\":" << qpc_frequency
         << ",\"start_qpc\":" << start_qpc << ",\"trace_frames\":" << (config.trace_frames ? "true" : "false")
         << ",\"roi_width\":" << config.roi.width << ",\"roi_height\":" << config.roi.height
         << ",\"burst_offsets_ms\":[0,100,200],\"periodic_interval_ms\":" << c.periodic_interval
@@ -78,7 +78,8 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
         const auto begin = steady_clock::now();
         const auto begin_qpc = core::qpc_ticks();
         ++prepare_calls;
-        const auto changed = source.prepare(reinterpret_cast<std::uintptr_t>(selected.handle), config.roi);
+        const auto changed = source.prepare(reinterpret_cast<std::uintptr_t>(selected.handle),
+                                            config.roi, selected.process_id);
         const auto elapsed = duration<double, std::milli>(steady_clock::now() - begin).count();
         prepare_ms += elapsed;
         if (config.trace_frames && (changed || elapsed >= 1)) writer.trace_event(
@@ -154,7 +155,8 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
             ",\"focused\":" + std::string(focused ? "true" : "false") + '}');
     };
     try {
-        report_state(GetForegroundWindow() == selected.handle);
+        bool was_focused = GetForegroundWindow() == selected.handle;
+        report_state(was_focused);
         const collection::Millis stop_at = config.collect_seconds > 0
             ? static_cast<collection::Millis>(config.collect_seconds) * 1000
             : (std::numeric_limits<collection::Millis>::max)();
@@ -179,12 +181,14 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                 bool changed = false;
                 std::string failure;
                 try {
-                    if (!IsWindow(selected.handle)) {
+                    DWORD current_pid{};
+                    if (!IsWindow(selected.handle) ||
+                        (GetWindowThreadProcessId(selected.handle, &current_pid), current_pid != selected.process_id)) {
                         selected = windows::find_unique_window(title);
                         input.set_target(selected.handle);
                     }
                     if (input_only) {
-                        (void)windows::inspect_window_geometry(selected.handle);
+                        (void)windows::inspect_window_geometry(selected.handle, selected.process_id);
                         ready = true;
                     } else if (legacy || (enabled && GetForegroundWindow() == selected.handle)) {
                         changed = timed_prepare();
@@ -215,6 +219,11 @@ void collect(const config::AppConfig& config, const core::Logger& logger) {
                 if (event.action == input::Action::click) scheduler.click(event.at_ms);
             }
             const bool focused = GetForegroundWindow() == selected.handle;
+            if (focused && !was_focused) {
+                // Reject accumulated DWM frames presented before the selected window regained focus.
+                source.set_minimum_present_qpc(core::qpc_ticks());
+            }
+            was_focused = focused;
             if (!legacy && !input_only && ready && (!enabled || !focused || stopping)) {
                 source.reset();
                 ready = false;

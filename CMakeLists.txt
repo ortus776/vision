@@ -52,7 +52,7 @@ if(WIN32)
     )
     target_compile_definitions(pubg_vision_windows PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX
         PRIVATE PUBGVISION_VERSION="${PROJECT_VERSION}")
-    target_link_libraries(pubg_vision_windows PUBLIC pubg_vision_core d3d11 dxgi windowscodecs ole32 user32 gdi32 windowsapp)
+    target_link_libraries(pubg_vision_windows PUBLIC pubg_vision_core d3d11 dxgi windowscodecs ole32 user32 gdi32)
     target_link_libraries(pubg_vision_app PRIVATE pubg_vision_windows)
 else()
     target_sources(pubg_vision_app PRIVATE src/capture/desktop_capture_stub.cpp src/app/collect_stub.cpp src/app/live_stub.cpp)

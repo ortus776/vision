@@ -47,39 +47,38 @@ void inference_demo(const config::AppConfig& config, const core::Logger& logger)
     const auto start = steady_clock::now();
     const inference::Clock now = [&] { return duration_cast<milliseconds>(steady_clock::now() - start).count(); };
     inference::PreparedInput scratch;
+    // Generate the static synthetic background once and reuse it across demo frames.
+    std::vector<std::uint8_t> background(static_cast<std::size_t>(size.width) * size.height * 4U);
+    for (std::int32_t y = 0; y < size.height; ++y) {
+        const auto red = static_cast<std::uint8_t>(40 + (static_cast<std::int64_t>(y) * 120 / size.height));
+        for (std::int32_t x = 0; x < size.width; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * size.width + x) * 4U;
+            background[offset] = static_cast<std::uint8_t>(40 + (static_cast<std::int64_t>(x) * 120 / size.width));
+            background[offset + 1] = 40;
+            background[offset + 2] = red;
+            background[offset + 3] = 255;
+        }
+    }
+    std::vector<std::uint8_t> surface(background.size());
     for (std::int32_t i = 1; i <= config.demo_frames; ++i) {
         core::Frame frame;
         frame.size = frame.source_size = size; frame.roi = {0, 0, size.width, size.height};
         frame.generation = 1; frame.captured_ms = now();
-        frame.pixels.resize(static_cast<std::size_t>(size.width) * size.height * 4U);
-        for (std::int32_t y = 0; y < size.height; ++y) for (std::int32_t x = 0; x < size.width; ++x) {
-            const auto offset = (static_cast<std::size_t>(y) * size.width + x) * 4U;
-            frame.pixels[offset] = static_cast<std::uint8_t>(40 + (static_cast<std::int64_t>(x) * 120 / size.width));
-            frame.pixels[offset + 1] = 40;
-            frame.pixels[offset + 2] = static_cast<std::uint8_t>(40 + (static_cast<std::int64_t>(y) * 120 / size.height));
-            frame.pixels[offset + 3] = 255;
-        }
+        frame.pixels = background;
         inference::FramePacket packet{static_cast<std::uint64_t>(i), std::move(frame)};
         const auto result = inference::process(packet, *model, config.inference.postprocess, scratch, now);
-        render::composite(packet.frame, render::rasterize(size, result.detections, config.overlay_style));
+        render::rasterize_into(size, result.detections, surface, config.overlay_style, true);
+        render::composite(packet.frame, surface);
         std::ostringstream filename;
         filename << "frame_" << std::setw(8) << std::setfill('0') << i << ".png";
         const auto relative = "images/" + filename.str();
         const auto temporary = directory / (relative + ".tmp");
         capture::encode_png(temporary, size, packet.frame.pixels);
-        std::filesystem::rename(temporary, directory / relative);
-        manifest << std::setprecision(9) << "{\"frame_id\":" << result.frame_id << ",\"path\":" << core::json_string(relative)
-            << ",\"captured_ms\":" << result.captured_ms << ",\"completed_ms\":" << result.completed_ms << ",\"detections\":[";
-        bool comma = false;
-        for (const auto& detection : result.detections) {
-            if (comma) manifest << ',';
-            comma = true;
-            const auto& b = detection.box;
-            manifest << "{\"class_id\":" << detection.class_id << ",\"confidence\":" << detection.confidence
-                << ",\"box\":{\"left\":" << b.left << ",\"top\":" << b.top
-                << ",\"right\":" << b.right << ",\"bottom\":" << b.bottom << "}}";
-        }
-        manifest << "]}\n"; manifest.flush();
+        core::atomic_rename(temporary, directory / relative);
+        manifest << "{\"frame_id\":" << result.frame_id << ",\"path\":" << core::json_string(relative)
+            << ",\"captured_ms\":" << result.captured_ms << ",\"completed_ms\":" << result.completed_ms
+            << ",\"detections\":" << inference::detections_json(result.detections) << "}\n";
+        manifest.flush();
     }
     manifest.close();
     logger.write(core::LogLevel::info, "Inference demo (" + std::string(model->backend_name()) + "): " + directory.string() +

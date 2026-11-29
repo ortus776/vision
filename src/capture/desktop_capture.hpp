@@ -26,11 +26,12 @@ void capture_once(const config::AppConfig& config, const core::Logger& logger);
 // Thread-affine persistent source. prepare refreshes geometry and reports generation changes.
 class DesktopCapture {
 public:
-    explicit DesktopCapture(bool hold_frame = false, bool set_opaque_alpha = true);
+    explicit DesktopCapture(bool hold_frame = false, bool set_opaque_alpha = true, bool collect_timings = true);
     ~DesktopCapture();
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
-    bool prepare(std::uintptr_t window, core::Size roi);
+    bool prepare(std::uintptr_t window, core::Size roi, std::uint32_t expected_pid = 0);
+    void set_minimum_present_qpc(std::int64_t qpc) noexcept;
     void reset();
     [[nodiscard]] CaptureStats stats() const;
     [[nodiscard]] CaptureTimings last_timings() const;
@@ -44,5 +45,6 @@ void encode_png(const std::filesystem::path& path, core::Size size,
                 const std::vector<std::uint8_t>& pixels);
 void encode_png_no_filter(const std::filesystem::path& path, core::Size size,
                           const std::vector<std::uint8_t>& pixels);
+[[nodiscard]] core::Frame load_png(const std::filesystem::path& path);
 
 } // namespace pubg_vision::capture

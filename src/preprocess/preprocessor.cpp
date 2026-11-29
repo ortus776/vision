@@ -1,7 +1,11 @@
 #include "preprocess/preprocessor.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace pubg_vision::preprocess {
 namespace {
@@ -73,13 +77,29 @@ void prepare(const core::Frame& frame, const inference::ModelSpec& spec,
     // Fast path: 1:1 copy + BGRA->RGB planar deinterleave + normalize (no bilinear interpolation).
     if (frame.size.width == resized.width && frame.size.height == resized.height) {
         const auto w = static_cast<std::size_t>(resized.width);
+#if defined(__AVX2__)
+        const __m256i mask_ff = _mm256_set1_epi32(0xFF);
+        const __m256 v_inv255 = _mm256_set1_ps(inv255);
+#endif
         for (std::int32_t y = 0; y < resized.height; ++y) {
             const auto* src_row = src_base + static_cast<std::size_t>(y) * src_stride;
             const auto dst_row_off = static_cast<std::size_t>(y + top) * in_w;
             float* dst_r = dst_r_base + dst_row_off;
             float* dst_g = dst_g_base + dst_row_off;
             float* dst_b = dst_b_base + dst_row_off;
-            for (std::size_t x = 0; x < w; ++x) {
+            std::size_t x = 0;
+#if defined(__AVX2__)
+            for (; x + 8U <= w; x += 8U) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_row + x * 4U));
+                const __m256i vb = _mm256_and_si256(v, mask_ff);
+                const __m256i vg = _mm256_and_si256(_mm256_srli_epi32(v, 8), mask_ff);
+                const __m256i vr = _mm256_and_si256(_mm256_srli_epi32(v, 16), mask_ff);
+                _mm256_storeu_ps(dst_b + x, _mm256_mul_ps(_mm256_cvtepi32_ps(vb), v_inv255));
+                _mm256_storeu_ps(dst_g + x, _mm256_mul_ps(_mm256_cvtepi32_ps(vg), v_inv255));
+                _mm256_storeu_ps(dst_r + x, _mm256_mul_ps(_mm256_cvtepi32_ps(vr), v_inv255));
+            }
+#endif
+            for (; x < w; ++x) {
                 const auto off = x * 4U;
                 dst_b[x] = static_cast<float>(src_row[off]) * inv255;
                 dst_g[x] = static_cast<float>(src_row[off + 1U]) * inv255;
@@ -133,7 +153,38 @@ void prepare(const core::Frame& frame, const inference::ModelSpec& spec,
         float* dst_g = dst_g_base + dst_row_off;
         float* dst_b = dst_b_base + dst_row_off;
 
-        for (std::size_t x = 0; x < rw; ++x) {
+        std::size_t x = 0;
+#if defined(__AVX2__)
+        const __m128 v_wy0 = _mm_set1_ps(wy0);
+        const __m128 v_wy1 = _mm_set1_ps(wy1);
+        const auto load_bgra = [](const std::uint8_t* ptr) noexcept -> __m128 {
+            std::uint32_t px{};
+            std::memcpy(&px, ptr, sizeof(px));
+            return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(px))));
+        };
+        const auto interp_pixel = [&](std::size_t idx) noexcept -> __m128 {
+            const auto o0 = x0_offsets[idx];
+            const auto o1 = x1_offsets[idx];
+            const float wx1 = wx_table[idx];
+            const __m128 v_wx1 = _mm_set1_ps(wx1);
+            const __m128 v_wx0 = _mm_set1_ps(1.0F - wx1);
+            const __m128 top_px = _mm_fmadd_ps(load_bgra(row0 + o1), v_wx1, _mm_mul_ps(load_bgra(row0 + o0), v_wx0));
+            const __m128 bot_px = _mm_fmadd_ps(load_bgra(row1 + o1), v_wx1, _mm_mul_ps(load_bgra(row1 + o0), v_wx0));
+            return _mm_fmadd_ps(bot_px, v_wy1, _mm_mul_ps(top_px, v_wy0));
+        };
+        // Process 4 pixels at once: compute all 4 BGRA channels via FMA, then transpose to planar stores.
+        for (; x + 4U <= rw; x += 4U) {
+            __m128 p0 = interp_pixel(x);
+            __m128 p1 = interp_pixel(x + 1U);
+            __m128 p2 = interp_pixel(x + 2U);
+            __m128 p3 = interp_pixel(x + 3U);
+            _MM_TRANSPOSE4_PS(p0, p1, p2, p3);
+            _mm_storeu_ps(dst_b + x, p0);
+            _mm_storeu_ps(dst_g + x, p1);
+            _mm_storeu_ps(dst_r + x, p2);
+        }
+#endif
+        for (; x < rw; ++x) {
             const auto o0 = x0_offsets[x];
             const auto o1 = x1_offsets[x];
             const float wx1 = wx_table[x];

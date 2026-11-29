@@ -21,6 +21,13 @@ int wmain(int argc, wchar_t* argv[]) {
                 for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::uint8_t>(i % 256);
                 dataset::encode_png_stored(root / (std::to_string(height) + ".png"), {1, height}, pixels);
             }
+            // Wide image exercises AVX2 32-byte BGRA->RGBA + Adler-32 + PCLMULQDQ CRC32 + scalar tails.
+            {
+                constexpr int w = 73, h = 29;
+                std::vector<std::uint8_t> wide(static_cast<std::size_t>(w) * h * 4U);
+                for (std::size_t i = 0; i < wide.size(); ++i) wide[i] = static_cast<std::uint8_t>((i * 37U + 11U) & 255U);
+                dataset::encode_png_stored(root / "wide_simd.png", {w, h}, wide);
+            }
             const auto rejects = [&](core::Size size, const std::vector<std::uint8_t>& pixels) {
                 try { dataset::encode_png_stored(root / "invalid.png", size, pixels); }
                 catch (const std::invalid_argument&) { return; }

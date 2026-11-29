@@ -3,6 +3,7 @@
 #include "platform/windows/window_selection.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -11,8 +12,48 @@
 namespace pubg_vision::platform::windows {
 namespace {
 
-BOOL append_window(HWND handle, std::vector<WindowInfo>& windows) {
+std::optional<WindowGeometry> try_inspect_geometry(HWND handle, DWORD expected_pid = 0) noexcept {
     if (!IsWindowVisible(handle) || IsIconic(handle) || GetWindow(handle, GW_OWNER) != nullptr) {
+        return std::nullopt;
+    }
+    DWORD pid{};
+    GetWindowThreadProcessId(handle, &pid);
+    if (expected_pid != 0 && pid != expected_pid) {
+        return std::nullopt;
+    }
+
+    RECT client{};
+    if (!GetClientRect(handle, &client) || client.right <= client.left || client.bottom <= client.top) {
+        return std::nullopt;
+    }
+
+    POINT top_left{client.left, client.top};
+    POINT bottom_right{client.right, client.bottom};
+    if (!ClientToScreen(handle, &top_left) || !ClientToScreen(handle, &bottom_right)) {
+        return std::nullopt;
+    }
+
+    const core::Rect client_screen{
+        top_left.x,
+        top_left.y,
+        bottom_right.x - top_left.x,
+        bottom_right.y - top_left.y,
+    };
+    if (!client_screen.valid()) {
+        return std::nullopt;
+    }
+
+    return WindowGeometry{
+        handle,
+        pid,
+        client_screen,
+        MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST),
+    };
+}
+
+BOOL append_window(HWND handle, std::vector<WindowInfo>& windows) {
+    const auto geometry = try_inspect_geometry(handle);
+    if (!geometry) {
         return TRUE;
     }
 
@@ -28,32 +69,12 @@ BOOL append_window(HWND handle, std::vector<WindowInfo>& windows) {
     }
     title.resize(static_cast<std::size_t>(copied));
 
-    RECT client{};
-    if (!GetClientRect(handle, &client) || client.right <= client.left || client.bottom <= client.top) {
-        return TRUE;
-    }
-
-    POINT top_left{client.left, client.top};
-    POINT bottom_right{client.right, client.bottom};
-    if (!ClientToScreen(handle, &top_left) || !ClientToScreen(handle, &bottom_right)) {
-        return TRUE;
-    }
-
-    const core::Rect client_screen{
-        top_left.x,
-        top_left.y,
-        bottom_right.x - top_left.x,
-        bottom_right.y - top_left.y,
-    };
-    if (!client_screen.valid()) {
-        return TRUE;
-    }
-
     windows.push_back(WindowInfo{
-        handle,
+        geometry->handle,
+        geometry->process_id,
         std::move(title),
-        client_screen,
-        MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST),
+        geometry->client_screen,
+        geometry->monitor,
     });
     return TRUE;
 }
@@ -142,30 +163,16 @@ WindowInfo inspect_window(HWND handle) {
     return std::move(windows.front());
 }
 
-WindowGeometry inspect_window_geometry(HWND handle) {
+WindowGeometry inspect_window_geometry(HWND handle, DWORD expected_pid) {
     if (!IsWindow(handle)) throw std::runtime_error("selected window no longer exists");
-    if (!IsWindowVisible(handle) || IsIconic(handle) || GetWindow(handle, GW_OWNER) != nullptr)
-        throw std::runtime_error("selected window is minimized or unavailable");
-    RECT client{};
-    if (!GetClientRect(handle, &client) || client.right <= client.left || client.bottom <= client.top)
-        throw std::runtime_error("selected window is minimized or unavailable");
-    POINT top_left{client.left, client.top};
-    POINT bottom_right{client.right, client.bottom};
-    if (!ClientToScreen(handle, &top_left) || !ClientToScreen(handle, &bottom_right))
-        throw std::runtime_error("selected window is minimized or unavailable");
-    const core::Rect client_screen{
-        top_left.x,
-        top_left.y,
-        bottom_right.x - top_left.x,
-        bottom_right.y - top_left.y,
-    };
-    if (!client_screen.valid())
-        throw std::runtime_error("selected window is minimized or unavailable");
-    return WindowGeometry{
-        handle,
-        client_screen,
-        MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST),
-    };
+    if (expected_pid != 0) {
+        DWORD pid{};
+        GetWindowThreadProcessId(handle, &pid);
+        if (pid != expected_pid) throw std::runtime_error("selected window no longer exists");
+    }
+    const auto geometry = try_inspect_geometry(handle, expected_pid);
+    if (!geometry) throw std::runtime_error("selected window is minimized or unavailable");
+    return *geometry;
 }
 
 std::wstring wide_from_utf8(std::string_view text) {
@@ -178,6 +185,20 @@ std::wstring wide_from_utf8(std::string_view text) {
                             static_cast<int>(text.size()), result.data(), count) != count)
         throw std::runtime_error("could not convert window title from UTF-8");
     return result;
+}
+
+std::string utf8_from_wide(std::wstring_view text) {
+    if (text.empty()) return {};
+    const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                                             static_cast<int>(text.size()), nullptr, 0,
+                                             nullptr, nullptr);
+    if (required <= 0) throw std::runtime_error("could not convert UTF-16 text to UTF-8");
+    std::string converted(static_cast<std::size_t>(required), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                            static_cast<int>(text.size()), converted.data(), required,
+                            nullptr, nullptr) != required)
+        throw std::runtime_error("could not convert UTF-16 text to UTF-8");
+    return converted;
 }
 
 } // namespace pubg_vision::platform::windows

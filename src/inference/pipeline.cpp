@@ -2,6 +2,8 @@
 #include "preprocess/preprocessor.hpp"
 #include "postprocess/postprocessor.hpp"
 #include <chrono>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 namespace pubg_vision::inference {
@@ -30,9 +32,25 @@ bool visible(const DetectionResult& r, std::uint64_t generation, core::Rect roi,
         r.roi.width == roi.width && r.roi.height == roi.height && now_ms >= r.captured_ms &&
         static_cast<std::uint64_t>(now_ms) - static_cast<std::uint64_t>(r.captured_ms) <= static_cast<std::uint64_t>(ttl_ms);
 }
+std::string detections_json(std::span<const Detection> detections) {
+    std::ostringstream out;
+    out << std::setprecision(9) << '[';
+    bool first = true;
+    for (const auto& d : detections) {
+        if (!first) out << ',';
+        first = false;
+        const auto& b = d.box;
+        out << "{\"class_id\":" << d.class_id << ",\"confidence\":" << d.confidence
+            << ",\"box\":{\"left\":" << b.left << ",\"top\":" << b.top
+            << ",\"right\":" << b.right << ",\"bottom\":" << b.bottom << "}}";
+    }
+    out << ']';
+    return out.str();
+}
 Pipeline::Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock,
-                   std::shared_ptr<core::BufferPool> pool)
-    : model_(std::move(model)), settings_(settings), clock_(std::move(clock)), pool_(std::move(pool)) {
+                   std::shared_ptr<core::BufferPool> pool, std::function<void()> on_result)
+    : model_(std::move(model)), settings_(settings), clock_(std::move(clock)),
+      pool_(std::move(pool)), on_result_(std::move(on_result)) {
     if (!model_ || !clock_) throw std::invalid_argument("pipeline requires model and clock");
     model_->spec().validate(); settings_.validate();
     worker_ = std::thread([this] { run(); });
@@ -152,13 +170,18 @@ void Pipeline::run() noexcept {
             catch (const Cancelled&) {
                 std::lock_guard lock(mutex_); ++stats_.stale_discarded; continue;
             }
-            std::lock_guard lock(mutex_);
-            ++stats_.processed;
-            if (!stopping_ && active_ && result.generation == generation_ && revision == revision_ &&
-                visible(result, generation_, result.roi, clock_(), settings_.ttl_ms)) {
-                result_ = std::move(result);
-                ++result_version_;
-            } else ++stats_.stale_discarded;
+            bool published = false;
+            {
+                std::lock_guard lock(mutex_);
+                ++stats_.processed;
+                if (!stopping_ && active_ && result.generation == generation_ && revision == revision_ &&
+                    visible(result, generation_, result.roi, clock_(), settings_.ttl_ms)) {
+                    result_ = std::move(result);
+                    ++result_version_;
+                    published = true;
+                } else ++stats_.stale_discarded;
+            }
+            if (published && on_result_) on_result_();
         }
     } catch (...) {
         std::lock_guard lock(mutex_);

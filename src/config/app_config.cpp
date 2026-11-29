@@ -81,7 +81,8 @@ ParseResult parse_arguments(std::span<const std::string_view> args) {
                 }
             } else if (arg == "--image" || arg == "--replay") {
                 auto& path = arg == "--image" ? result.config.image : result.config.replay;
-                path = std::filesystem::u8path(value);
+                path = std::filesystem::path(std::u8string(
+                    reinterpret_cast<const char8_t*>(value.data()), value.size()));
             } else if (arg == "--output") {
                 output_explicit = true;
                 result.config.output = std::filesystem::path(std::u8string(

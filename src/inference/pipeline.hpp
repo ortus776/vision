@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include "core/buffer_pool.hpp"
 #include "core/frame.hpp"
@@ -29,12 +30,14 @@ using Clock = std::function<std::int64_t()>; // Same monotonic origin as Frame::
     const PostprocessSettings& settings, PreparedInput& scratch, const Clock& clock, std::stop_token stop = {});
 [[nodiscard]] bool visible(const DetectionResult& result, std::uint64_t generation,
     core::Rect roi, std::int64_t now_ms, std::int32_t ttl_ms) noexcept;
+[[nodiscard]] std::string detections_json(std::span<const Detection> detections);
 
 // One replaceable pending frame and one result. No FIFO of obsolete images.
 class Pipeline {
 public:
     Pipeline(std::unique_ptr<Model> model, PipelineSettings settings, Clock clock,
-             std::shared_ptr<core::BufferPool> pool = nullptr);
+             std::shared_ptr<core::BufferPool> pool = nullptr,
+             std::function<void()> on_result = {});
     ~Pipeline();
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
@@ -51,6 +54,7 @@ private:
     PipelineSettings settings_;
     Clock clock_;
     std::shared_ptr<core::BufferPool> pool_;
+    std::function<void()> on_result_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::optional<FramePacket> pending_;

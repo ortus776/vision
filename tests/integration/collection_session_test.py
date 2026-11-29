@@ -44,6 +44,16 @@ class RealCollectionSession(unittest.TestCase):
                     b, g, r, a = ((y * 4 + c) % 256 for c in range(4))
                     expected.extend((0, r, g, b, a))
                 self.assertEqual(raw, expected)
+            width, decoded_height, channels, raw = read_png(directory / 'wide_simd.png')
+            self.assertEqual((width, decoded_height, channels), (73, 29, 4))
+            expected_wide = bytearray()
+            for y in range(29):
+                expected_wide.append(0)
+                for x in range(73):
+                    base = (y * 73 + x) * 4
+                    b, g, r, a = (((base + c) * 37 + 11) & 255 for c in range(4))
+                    expected_wide.extend((r, g, b, a))
+            self.assertEqual(raw, expected_wide)
 
     def test_scheduler_ranges_and_wic_png(self):
         for scenario, requested, skipped in [('late', 3600000, 3599999), ('overflow', 60000, 59998), ('store', 3600000, 3599999)]:

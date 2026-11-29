@@ -2,12 +2,14 @@
 #include "app/inference_model.hpp"
 #include "capture/desktop_capture.hpp"
 #include "core/buffer_pool.hpp"
+#include "core/performance_clock.hpp"
 #include "input/windows_input.hpp"
 #include "platform/windows/window_selection.hpp"
 #include "render/windows_overlay.hpp"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -17,8 +19,19 @@ namespace {
 bool same(core::Rect a, core::Rect b) {
     return a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height;
 }
+struct Win32Event {
+    HANDLE handle{};
+    Win32Event() : handle(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+        if (!handle) throw std::runtime_error("CreateEventW failed");
+    }
+    ~Win32Event() { if (handle) CloseHandle(handle); }
+    Win32Event(const Win32Event&) = delete;
+    Win32Event& operator=(const Win32Event&) = delete;
+    void signal() const noexcept { if (handle) SetEvent(handle); }
+};
 struct Target {
     HWND handle{};
+    DWORD process_id{};
     core::Rect client, roi;
     HMONITOR monitor{};
     std::uint64_t generation{};
@@ -28,10 +41,11 @@ struct CaptureStatus { std::uint64_t generation{}, failures{}; bool ready{}; std
 class CaptureWorker {
 public:
     CaptureWorker(inference::Pipeline& pipeline, inference::Clock clock, core::Size size,
-                  std::int32_t target_fps, bool synthetic, std::shared_ptr<core::BufferPool> pool)
+                  std::int32_t target_fps, bool synthetic, std::shared_ptr<core::BufferPool> pool,
+                  std::function<void()> on_status_change)
         : pipeline_(pipeline), clock_(std::move(clock)), size_(size),
           period_(std::chrono::microseconds(1000000 / (std::max)(1, target_fps))),
-          synthetic_(synthetic), pool_(std::move(pool)) {
+          synthetic_(synthetic), pool_(std::move(pool)), on_status_change_(std::move(on_status_change)) {
         if (!size.valid() || static_cast<std::uint64_t>(size.width) * size.height > 16U * 1024U * 1024U)
             throw std::invalid_argument("live ROI exceeds the supported BGRA buffer size");
         worker_ = std::thread([this] { run(); });
@@ -52,8 +66,8 @@ private:
         // DesktopCapture and all D3D11/DXGI resources stay on this thread.
         try {
             std::unique_ptr<capture::DesktopCapture> source;
-            // Hold desktop frame between sparse captures and skip unused alpha fill in live inference.
-            if (!synthetic_) source = std::make_unique<capture::DesktopCapture>(true, false);
+            // Hold desktop frame between sparse captures, skip unused alpha fill and per-stage timings.
+            if (!synthetic_) source = std::make_unique<capture::DesktopCapture>(true, false, false);
             const auto frame_bytes = static_cast<std::size_t>(size_.width) * size_.height * 4U;
             std::uint64_t frame_id = 0;
             bool source_open = false;
@@ -84,18 +98,32 @@ private:
                         std::fill(buffer.begin(), buffer.end(), static_cast<std::uint8_t>(48));
                         frame->pixels = std::move(buffer);
                     } else {
-                        source->prepare(reinterpret_cast<std::uintptr_t>(target.handle), size_);
+                        const bool reopened = !source_open;
+                        source->prepare(reinterpret_cast<std::uintptr_t>(target.handle), size_, target.process_id);
+                        if (reopened) source->set_minimum_present_qpc(core::qpc_ticks());
                         source_open = true;
+                        bool notify_ready = false;
+                        {
+                            std::lock_guard lock(mutex_);
+                            notify_ready = !status_.ready || status_.generation != target.generation;
+                            status_.generation = target.generation; status_.ready = true; status_.error.clear();
+                        }
+                        if (notify_ready && on_status_change_) on_status_change_();
                         frame = source->next(10, pool_ ? &buffer : nullptr);
                         if (pool_ && !buffer.empty()) pool_->release(std::move(buffer));
                     }
-                    {
-                        std::lock_guard lock(mutex_);
-                        status_.generation = target.generation; status_.ready = true; status_.error.clear();
+                    if (synthetic_) {
+                        bool notify_ready = false;
+                        {
+                            std::lock_guard lock(mutex_);
+                            notify_ready = !status_.ready || status_.generation != target.generation;
+                            status_.generation = target.generation; status_.ready = true; status_.error.clear();
+                        }
+                        if (notify_ready && on_status_change_) on_status_change_();
                     }
                     if (frame && same(frame->roi, target.roi) && GetForegroundWindow() == target.handle) {
-                        // Reject a geometry change that occurred during the copy.
-                        const auto current = platform::windows::inspect_window_geometry(target.handle);
+                        // Reject a geometry change or HWND reuse that occurred during the copy.
+                        const auto current = platform::windows::inspect_window_geometry(target.handle, target.process_id);
                         if (same(current.client_screen, target.client) && current.monitor == target.monitor) {
                             frame->captured_ms = clock_(); frame->generation = target.generation;
                             submitted = pipeline_.submit({++frame_id, std::move(*frame)});
@@ -112,6 +140,7 @@ private:
                     status_.generation = target.generation; status_.ready = false;
                     status_.error = error.what(); ++status_.failures;
                     const auto failed_generation = target.generation;
+                    if (on_status_change_) on_status_change_();
                     // Recovery wait is interruptible by stop or a new source state.
                     wake_.wait_for(lock, std::chrono::seconds(1), [&] {
                         return stopping_ || !target_.active || target_.generation != failed_generation;
@@ -135,6 +164,7 @@ private:
             }
         } catch (...) {
             std::lock_guard lock(mutex_); status_.ready = false; ++status_.failures; error_ = std::current_exception();
+            if (on_status_change_) on_status_change_();
         }
     }
 public:
@@ -150,6 +180,7 @@ private:
     std::chrono::microseconds period_;
     bool synthetic_{};
     std::shared_ptr<core::BufferPool> pool_;
+    std::function<void()> on_status_change_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     Target target_;
@@ -170,14 +201,16 @@ void live(const config::AppConfig& config, const core::Logger& logger) {
     auto model = make_model(config);
     const std::string backend(model->backend_name());
     const std::string live_state_text = "LIVE (" + backend + "): processing selected window";
+    Win32Event ui_wake;
+    auto signal_ui = [&] { ui_wake.signal(); };
     auto pool = std::make_shared<core::BufferPool>(4);
-    inference::Pipeline pipeline(std::move(model), config.inference, now, pool);
+    inference::Pipeline pipeline(std::move(model), config.inference, now, pool, signal_ui);
     pipeline.invalidate(1, false);
     render::WindowsOverlay overlay;
     // Live mode only uses F8/F9 hotkeys; do not register mouse Raw Input to avoid 1000Hz wakeups.
     input::WindowsInput input(now, false);
     input.set_target(selected.handle);
-    CaptureWorker capture(pipeline, now, config.roi, config.inference.fps, config.synthetic_source, pool);
+    CaptureWorker capture(pipeline, now, config.roi, config.inference.fps, config.synthetic_source, pool, signal_ui);
     Target previous;
     std::uint64_t generation = 1, seen_failures = 0, drawn_frame = 0, result_version = 0;
     std::optional<inference::DetectionResult> cached_result;
@@ -203,13 +236,16 @@ void live(const config::AppConfig& config, const core::Logger& logger) {
         std::string_view state_view;
         std::string error_state;
         try {
-            if (!IsWindow(selected.handle)) {
+            DWORD current_pid{};
+            if (!IsWindow(selected.handle) ||
+                (GetWindowThreadProcessId(selected.handle, &current_pid), current_pid != selected.process_id)) {
                 if (steady_clock::now() < retry_at) throw std::runtime_error("waiting for selected window");
                 retry_at = steady_clock::now() + seconds(1);
                 selected = windows::find_unique_window(title); input.set_target(selected.handle);
             }
-            const auto current = windows::inspect_window_geometry(selected.handle);
-            target.handle = current.handle; target.client = current.client_screen; target.monitor = current.monitor;
+            const auto current = windows::inspect_window_geometry(selected.handle, selected.process_id);
+            target.handle = current.handle; target.process_id = current.process_id;
+            target.client = current.client_screen; target.monitor = current.monitor;
             target.roi = core::centered_rect(current.client_screen, config.roi);
             target.active = enabled && !stopping && GetForegroundWindow() == current.handle;
             state_view = !enabled ? std::string_view("PAUSED by F8")
@@ -225,8 +261,9 @@ void live(const config::AppConfig& config, const core::Logger& logger) {
             seen_failures = status.failures;
             logger.write(core::LogLevel::warning, "Live capture recovering: " + status.error);
         }
-        if (target.handle != previous.handle || target.monitor != previous.monitor ||
-            !same(target.client, previous.client) || !same(target.roi, previous.roi) || target.active != previous.active) {
+        if (target.handle != previous.handle || target.process_id != previous.process_id ||
+            target.monitor != previous.monitor || !same(target.client, previous.client) ||
+            !same(target.roi, previous.roi) || target.active != previous.active) {
             ++generation; overlay.hide(); drawn = false; cached_result.reset();
         }
         // Capture recovery uses the same generation: its one-second retry must not be reset each UI tick.
@@ -244,8 +281,10 @@ void live(const config::AppConfig& config, const core::Logger& logger) {
                 overlay.show(*cached_result, config.overlay_style); drawn_frame = cached_result->frame_id; drawn = true;
             }
         } else { overlay.hide(); drawn = false; }
-        const DWORD wait_ms = target.active ? 16U : 100U;
-        MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        // Wakes immediately on new inference result, capture status change, or hotkey/message;
+        // fallback poll checks window geometry/focus/TTL without spinning at 60Hz.
+        const DWORD wait_ms = target.active ? 50U : 100U;
+        MsgWaitForMultipleObjectsEx(1, &ui_wake.handle, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
     overlay.hide(); capture.stop(); pipeline.stop();
     const auto stats = pipeline.stats();

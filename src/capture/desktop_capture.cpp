@@ -4,6 +4,9 @@
 #include <dxgi1_2.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#if defined(__AVX2__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -34,25 +37,6 @@ using Microsoft::WRL::ComPtr;
 
 [[nodiscard]] std::string hresult_text(HRESULT result);
 void check_hr(HRESULT result, const char* operation);
-
-[[nodiscard]] std::string utf8_from_wide(std::wstring_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
-                                              static_cast<int>(text.size()), nullptr, 0,
-                                              nullptr, nullptr);
-    if (required <= 0) {
-        throw std::runtime_error("could not convert a window title to UTF-8");
-    }
-    std::string converted(static_cast<std::size_t>(required), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
-                            static_cast<int>(text.size()), converted.data(), required,
-                            nullptr, nullptr) != required) {
-        throw std::runtime_error("could not convert a window title to UTF-8");
-    }
-    return converted;
-}
 
 class ComApartment {
 public:
@@ -249,6 +233,62 @@ struct SelectedOutput {
     throw std::runtime_error("could not find the DXGI output associated with the selected window");
 }
 
+void copy_staging_row(const std::uint8_t* src, std::uint8_t* dst,
+                      std::size_t width_pixels, bool set_opaque_alpha) noexcept {
+    const std::size_t bytes = width_pixels * 4U;
+#if defined(__AVX2__)
+    // Use non-temporal streaming loads (_mm256_stream_load_si256 / VMOVNTDQA) on 32-byte
+    // aligned spans to avoid USWC readback stalls while fusing alpha=255 via VPOR.
+    std::size_t offset = 0;
+    const auto addr = reinterpret_cast<std::uintptr_t>(src);
+    const std::size_t align_pad = (32U - (addr & 31U)) & 31U;
+    if (!set_opaque_alpha) {
+        if (align_pad > 0 && align_pad <= bytes) {
+            std::memcpy(dst, src, align_pad);
+            offset = align_pad;
+        }
+        for (; offset + 32U <= bytes; offset += 32U) {
+            const __m256i v = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(src + offset));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + offset), v);
+        }
+        if (offset < bytes) std::memcpy(dst + offset, src + offset, bytes - offset);
+        return;
+    }
+    if ((addr & 3U) == 0) {
+        const __m256i alpha_mask = _mm256_set1_epi32(static_cast<int>(0xFF000000U));
+        if (align_pad > 0 && align_pad <= bytes) {
+            for (; offset < align_pad; offset += 4U) {
+                std::uint32_t px{};
+                std::memcpy(&px, src + offset, sizeof(px));
+                px |= 0xFF000000U;
+                std::memcpy(dst + offset, &px, sizeof(px));
+            }
+        }
+        for (; offset + 32U <= bytes; offset += 32U) {
+            const __m256i v = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(src + offset));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + offset), _mm256_or_si256(v, alpha_mask));
+        }
+        for (; offset < bytes; offset += 4U) {
+            std::uint32_t px{};
+            std::memcpy(&px, src + offset, sizeof(px));
+            px |= 0xFF000000U;
+            std::memcpy(dst + offset, &px, sizeof(px));
+        }
+        return;
+    }
+#endif
+    if (!set_opaque_alpha) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    for (std::size_t x = 0; x < bytes; x += 4U) {
+        std::uint32_t px{};
+        std::memcpy(&px, src + x, sizeof(px));
+        px |= 0xFF000000U;
+        std::memcpy(dst + x, &px, sizeof(px));
+    }
+}
+
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> copy_desktop_crop(
     IDXGIOutputDuplication* duplication,
     ID3D11Device* device,
@@ -259,24 +299,20 @@ struct SelectedOutput {
     std::uint32_t timeout_ms,
     std::int64_t& source_qpc,
     std::int64_t minimum_present_qpc,
-    bool hold_frame, bool& held, bool set_opaque_alpha,
+    bool hold_frame, bool& held, bool set_opaque_alpha, bool collect_timings,
+    double ms_per_qpc_tick,
     std::vector<std::uint8_t>* recycle,
     CaptureStats& stats, CaptureTimings& timings) {
-    using Clock = std::chrono::steady_clock;
-    const auto elapsed = [](Clock::time_point begin) {
-        return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
-    };
-    D3D11_TEXTURE2D_DESC staging_desc{};
-    staging_desc.Width = static_cast<UINT>(roi.width);
-    staging_desc.Height = static_cast<UINT>(roi.height);
-    staging_desc.MipLevels = 1;
-    staging_desc.ArraySize = 1;
-    staging_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    staging_desc.SampleDesc.Count = 1;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
     if (!staging_texture) {
+        D3D11_TEXTURE2D_DESC staging_desc{};
+        staging_desc.Width = static_cast<UINT>(roi.width);
+        staging_desc.Height = static_cast<UINT>(roi.height);
+        staging_desc.MipLevels = 1;
+        staging_desc.ArraySize = 1;
+        staging_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        staging_desc.SampleDesc.Count = 1;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         check_hr(device->CreateTexture2D(&staging_desc, nullptr, staging_texture.GetAddressOf()),
                  "ID3D11Device::CreateTexture2D(staging)");
     }
@@ -295,13 +331,15 @@ struct SelectedOutput {
         if (remaining.count() <= 0) {
             return std::nullopt;
         }
-        const auto acquire_start = Clock::now();
-        if (!timings.acquire_start) timings.acquire_start = core::qpc_ticks();
+        const std::int64_t acquire_start = collect_timings ? core::qpc_ticks() : 0;
+        if (collect_timings && !timings.acquire_start) timings.acquire_start = acquire_start;
         const HRESULT result = duplication->AcquireNextFrame(
             static_cast<UINT>(remaining.count()), &frame_info,
             desktop_resource.GetAddressOf());
-        timings.acquire_end = core::qpc_ticks();
-        stats.acquire_ms += elapsed(acquire_start);
+        if (collect_timings) {
+            timings.acquire_end = core::qpc_ticks();
+            stats.acquire_ms += static_cast<double>(timings.acquire_end - acquire_start) * ms_per_qpc_tick;
+        }
         if (result == DXGI_ERROR_WAIT_TIMEOUT) {
             return std::nullopt;
         }
@@ -323,7 +361,7 @@ struct SelectedOutput {
 
     D3D11_TEXTURE2D_DESC desktop_desc{};
     desktop_texture->GetDesc(&desktop_desc);
-    if (desktop_desc.Format != staging_desc.Format) {
+    if (desktop_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
         throw std::runtime_error("the acquired desktop surface has an unsupported pixel format");
     }
     if (crop_on_output.left < 0 || crop_on_output.top < 0 ||
@@ -344,22 +382,22 @@ struct SelectedOutput {
                                    desktop_texture.Get(), 0, &source_box);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const auto map_start = Clock::now();
-    timings.map_start = core::qpc_ticks();
+    if (collect_timings) timings.map_start = core::qpc_ticks();
     check_hr(context->Map(staging_texture.Get(), 0, D3D11_MAP_READ, 0, &mapped),
              "ID3D11DeviceContext::Map(staging)");
-    timings.map_end = core::qpc_ticks();
-    const auto map_ms = elapsed(map_start);
-    stats.map_ms += map_ms;
-    stats.max_map_ms = (std::max)(stats.max_map_ms, map_ms);
+    if (collect_timings) {
+        timings.map_end = core::qpc_ticks();
+        const double map_ms = static_cast<double>(timings.map_end - timings.map_start) * ms_per_qpc_tick;
+        stats.map_ms += map_ms;
+        stats.max_map_ms = (std::max)(stats.max_map_ms, map_ms);
+    }
     struct UnmapGuard {
         ID3D11DeviceContext* context;
         ID3D11Resource* resource;
         ~UnmapGuard() { context->Unmap(resource, 0); }
     } unmap{context, staging_texture.Get()};
 
-    const auto copy_start = Clock::now();
-    timings.copy_start = core::qpc_ticks();
+    if (collect_timings) timings.copy_start = core::qpc_ticks();
     const auto stride = static_cast<std::size_t>(roi.width) * 4U;
     if (mapped.RowPitch < stride) throw std::runtime_error("DXGI RowPitch is smaller than the ROI row");
     source_qpc = frame_info.LastPresentTime.QuadPart;
@@ -368,31 +406,21 @@ struct SelectedOutput {
     if (recycle) pixels = std::move(*recycle);
     if (pixels.size() != buffer_size) pixels.resize(buffer_size);
     const auto* source_bytes = static_cast<const std::uint8_t*>(mapped.pData);
-    if (set_opaque_alpha) {
-        // Desktop pixels are opaque. Fuse alpha=255 into the single row copy pass.
-        const auto width = static_cast<std::size_t>(roi.width);
-        for (std::int32_t row = 0; row < roi.height; ++row) {
-            const auto* src_row = source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch;
-            auto* dst_row = pixels.data() + static_cast<std::size_t>(row) * stride;
-            for (std::size_t x = 0; x < width; ++x) {
-                std::uint32_t px{};
-                std::memcpy(&px, src_row + x * 4U, sizeof(px));
-                px |= 0xFF000000U;
-                std::memcpy(dst_row + x * 4U, &px, sizeof(px));
-            }
-        }
-    } else if (mapped.RowPitch == stride) {
-        std::memcpy(pixels.data(), source_bytes, buffer_size);
+    const auto width = static_cast<std::size_t>(roi.width);
+    if (mapped.RowPitch == stride) {
+        copy_staging_row(source_bytes, pixels.data(), width * static_cast<std::size_t>(roi.height), set_opaque_alpha);
     } else {
         for (std::int32_t row = 0; row < roi.height; ++row) {
-            std::memcpy(pixels.data() + static_cast<std::size_t>(row) * stride,
-                        source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch,
-                        stride);
+            copy_staging_row(source_bytes + static_cast<std::size_t>(row) * mapped.RowPitch,
+                             pixels.data() + static_cast<std::size_t>(row) * stride,
+                             width, set_opaque_alpha);
         }
     }
 
-    stats.copy_ms += elapsed(copy_start);
-    timings.copy_end = core::qpc_ticks();
+    if (collect_timings) {
+        timings.copy_end = core::qpc_ticks();
+        stats.copy_ms += static_cast<double>(timings.copy_end - timings.copy_start) * ms_per_qpc_tick;
+    }
     if (hold_frame) {
         // Keep ownership between sparse samples; release immediately before the next acquire.
         // The local guard still releases on every exception before this ownership transfer.
@@ -414,7 +442,7 @@ void list_windows() {
 
     std::cout << "Visible windows (title and client-area size):\n";
     for (const auto& window : windows) {
-        std::cout << "  " << utf8_from_wide(window.title) << " - "
+        std::cout << "  " << platform::windows::utf8_from_wide(window.title) << " - "
                   << window.client_screen.width << "x" << window.client_screen.height
                   << " at (" << window.client_screen.left << ","
                   << window.client_screen.top << ")";
@@ -441,17 +469,19 @@ struct DesktopCapture::Impl {
     HWND handle{};
     std::uint64_t generation{};
     std::int64_t minimum_present_qpc{};
-    bool hold_frame{}, held{}, set_opaque_alpha{true};
+    bool hold_frame{}, held{}, set_opaque_alpha{true}, collect_timings{true};
+    double ms_per_qpc_tick{1000.0 / static_cast<double>(core::qpc_frequency())};
     CaptureStats stats;
     CaptureTimings timings;
-    explicit Impl(bool hold, bool opaque_alpha) : hold_frame(hold), set_opaque_alpha(opaque_alpha) {}
+    explicit Impl(bool hold, bool opaque_alpha, bool timings_enabled)
+        : hold_frame(hold), set_opaque_alpha(opaque_alpha), collect_timings(timings_enabled) {}
     ~Impl() { release_held(); }
     void release_held() noexcept {
         if (held && duplication) (void)duplication->ReleaseFrame();
         held = false;
     }
-    bool prepare(HWND target, core::Size roi) {
-        const auto window = platform::windows::inspect_window_geometry(target);
+    bool prepare(HWND target, core::Size roi, DWORD expected_pid) {
+        const auto window = platform::windows::inspect_window_geometry(target, expected_pid);
         const auto absolute_roi = core::centered_rect(window.client_screen, roi);
         const auto native_roi = to_native_rect(absolute_roi);
         const POINT roi_center{
@@ -481,9 +511,7 @@ struct DesktopCapture::Impl {
             client.width != window.client_screen.width || client.height != window.client_screen.height;
         if (!changed) return false;
         release_held();
-        LARGE_INTEGER changed_at{};
-        QueryPerformanceCounter(&changed_at);
-        minimum_present_qpc = changed_at.QuadPart;
+        minimum_present_qpc = core::qpc_ticks();
         if (!duplication || handle != target || monitor != roi_monitor) {
             duplication.Reset(); context.Reset(); device.Reset(); staging.Reset();
             ComPtr<IDXGIFactory1> factory;
@@ -495,8 +523,9 @@ struct DesktopCapture::Impl {
                 throw std::runtime_error("rotated display modes are not supported in this milestone");
             }
 
+            // DesktopCapture is strictly thread-affine and does not use Direct2D interop.
             check_hr(D3D11CreateDevice(selected_output.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
-                                       nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                       nullptr, D3D11_CREATE_DEVICE_SINGLETHREADED, nullptr, 0,
                                        D3D11_SDK_VERSION, device.GetAddressOf(), nullptr,
                                        context.GetAddressOf()),
                      "D3D11CreateDevice");
@@ -511,11 +540,14 @@ struct DesktopCapture::Impl {
         return true;
     }
 };
-DesktopCapture::DesktopCapture(bool hold_frame, bool set_opaque_alpha)
-    : impl_(std::make_unique<Impl>(hold_frame, set_opaque_alpha)) {}
+DesktopCapture::DesktopCapture(bool hold_frame, bool set_opaque_alpha, bool collect_timings)
+    : impl_(std::make_unique<Impl>(hold_frame, set_opaque_alpha, collect_timings)) {}
 DesktopCapture::~DesktopCapture() = default;
-bool DesktopCapture::prepare(std::uintptr_t window, core::Size roi) {
-    return impl_->prepare(reinterpret_cast<HWND>(window), roi);
+bool DesktopCapture::prepare(std::uintptr_t window, core::Size roi, std::uint32_t expected_pid) {
+    return impl_->prepare(reinterpret_cast<HWND>(window), roi, static_cast<DWORD>(expected_pid));
+}
+void DesktopCapture::set_minimum_present_qpc(std::int64_t qpc) noexcept {
+    if (qpc > impl_->minimum_present_qpc) impl_->minimum_present_qpc = qpc;
 }
 void DesktopCapture::reset() {
     impl_->release_held();
@@ -528,19 +560,18 @@ std::optional<core::Frame> DesktopCapture::next(std::uint32_t timeout_ms, std::v
     if (!impl_->duplication) throw std::logic_error("capture source is not prepared");
     std::int64_t source_qpc{};
     ++impl_->stats.calls;
-    impl_->timings = {};
+    if (impl_->collect_timings) impl_->timings = {};
     auto pixels = copy_desktop_crop(impl_->duplication.Get(), impl_->device.Get(),
         impl_->context.Get(), impl_->local, impl_->size, impl_->staging, timeout_ms, source_qpc,
         impl_->minimum_present_qpc, impl_->hold_frame, impl_->held, impl_->set_opaque_alpha,
-        recycle, impl_->stats, impl_->timings);
+        impl_->collect_timings, impl_->ms_per_qpc_tick, recycle, impl_->stats, impl_->timings);
     if (!pixels) { ++impl_->stats.timeouts; return std::nullopt; }
     ++impl_->stats.frames;
     core::Frame frame;
     frame.size = impl_->size; frame.source_size = {impl_->client.width, impl_->client.height};
     frame.roi = impl_->absolute; frame.generation = impl_->generation;
     frame.pixels = std::move(*pixels); frame.source_qpc = source_qpc;
-    frame.captured_utc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+    if (impl_->collect_timings) frame.captured_utc_ms = core::utc_milliseconds();
     return frame;
 }
 void encode_png(const std::filesystem::path& path, core::Size size,
@@ -551,12 +582,41 @@ void encode_png_no_filter(const std::filesystem::path& path, core::Size size,
                           const std::vector<std::uint8_t>& pixels) {
     save_png(path, size, pixels, true);
 }
+core::Frame load_png(const std::filesystem::path& path) {
+    auto* factory = thread_wic_factory();
+    ComPtr<IWICBitmapDecoder> decoder;
+    check_hr(factory->CreateDecoderFromFilename(core::native_output_path(path).c_str(), nullptr,
+        GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf()),
+        "IWICImagingFactory::CreateDecoderFromFilename");
+    GUID format{};
+    check_hr(decoder->GetContainerFormat(&format), "IWICBitmapDecoder::GetContainerFormat");
+    if (!IsEqualGUID(format, GUID_ContainerFormatPng))
+        throw std::runtime_error("expected a PNG image");
+    ComPtr<IWICBitmapFrameDecode> source;
+    check_hr(decoder->GetFrame(0, source.GetAddressOf()), "IWICBitmapDecoder::GetFrame");
+    UINT width{}, height{};
+    check_hr(source->GetSize(&width, &height), "IWICBitmapFrameDecode::GetSize");
+    if (!width || !height || static_cast<std::uint64_t>(width) * height > 16U * 1024U * 1024U)
+        throw std::runtime_error("unsupported PNG dimensions");
+    ComPtr<IWICFormatConverter> converter;
+    check_hr(factory->CreateFormatConverter(converter.GetAddressOf()), "IWICImagingFactory::CreateFormatConverter");
+    check_hr(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppBGRA,
+        WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom),
+        "IWICFormatConverter::Initialize");
+    core::Frame frame;
+    frame.size = frame.source_size = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height)};
+    frame.roi = {0, 0, frame.size.width, frame.size.height};
+    frame.pixels.resize(static_cast<std::size_t>(width) * height * 4U);
+    check_hr(converter->CopyPixels(nullptr, width * 4U, static_cast<UINT>(frame.pixels.size()), frame.pixels.data()),
+        "IWICFormatConverter::CopyPixels");
+    return frame;
+}
 void capture_once(const config::AppConfig& config, const core::Logger& logger) {
     platform::windows::set_per_monitor_dpi_awareness();
     const auto window = platform::windows::find_unique_window(
         platform::windows::wide_from_utf8(config.window_title));
     DesktopCapture source;
-    source.prepare(reinterpret_cast<std::uintptr_t>(window.handle), config.roi);
+    source.prepare(reinterpret_cast<std::uintptr_t>(window.handle), config.roi, window.process_id);
     auto frame = source.next(5000);
     if (!frame) throw std::runtime_error("timed out waiting for a desktop image update");
     const auto directory = core::unique_directory(config.output,
@@ -564,7 +624,7 @@ void capture_once(const config::AppConfig& config, const core::Logger& logger) {
     const auto path = directory / "frame.png";
     auto temp = path; temp += ".tmp";
     encode_png(temp, config.roi, frame->pixels);
-    std::filesystem::rename(temp, path);
+    core::atomic_rename(temp, path);
     logger.write(core::LogLevel::info, "Captured ROI to " + path.string());
 }
 } // namespace pubg_vision::capture

@@ -6,6 +6,7 @@
 #include <exception>
 #ifdef _WIN32
 #include <windows.h>
+#include "platform/windows/window_selection.hpp"
 #endif
 
 #include "capture/desktop_capture.hpp"
@@ -23,14 +24,12 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::string> owned_args;
     owned_args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
     for (int i = 1; i < argc; ++i) {
-        const int length = static_cast<int>(std::wcslen(argv[i]));
-        const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], length,
-                                            nullptr, 0, nullptr, nullptr);
-        if (length && count <= 0) { std::cerr << "Invalid Unicode argument\n"; return 2; }
-        std::string value(static_cast<std::size_t>(count), '\0');
-        if (count) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], length,
-                                       value.data(), count, nullptr, nullptr);
-        owned_args.push_back(std::move(value));
+        try {
+            owned_args.push_back(pubg_vision::platform::windows::utf8_from_wide(argv[i]));
+        } catch (const std::exception&) {
+            std::cerr << "Invalid Unicode argument\n";
+            return 2;
+        }
     }
 #else
 int main(int argc, char* argv[]) {
