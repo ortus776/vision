@@ -70,3 +70,23 @@ def test_custom_non_square_crop_size() -> None:
     cropped, box = center_crop_image(img, crop_width=512, crop_height=384)
     assert cropped.size == (512, 384)
     assert box == (704, 348, 1216, 732)
+
+
+def test_crop_regenerates_mismatched_size_and_reports_stem_collision(tmp_path: Path) -> None:
+    src_dir = tmp_path / "downscaled"
+    out_dir = tmp_path / "crops"
+    src_dir.mkdir()
+    Image.new("RGB", (1920, 1080), color=(15, 25, 35)).save(src_dir / "frame.png")
+
+    r1 = run_crop(CropConfig(input_dir=src_dir, output_dir=out_dir, crop_width=640, crop_height=640), show_progress=False)
+    assert r1.saved == 1
+    # Re-running with new size 512x512 without overwrite must NOT keep stale 640x640
+    r2 = run_crop(CropConfig(input_dir=src_dir, output_dir=out_dir, crop_width=512, crop_height=512), show_progress=False)
+    assert r2.saved == 1 and r2.skipped_existing == 0
+    with Image.open(out_dir / "frame.png") as im:
+        assert im.size == (512, 512)
+
+    # Stem collision (frame.jpg + frame.png) must be flagged before thread pool
+    Image.new("RGB", (1920, 1080), color=(50, 60, 70)).save(src_dir / "frame.jpg")
+    r3 = run_crop(CropConfig(input_dir=src_dir, output_dir=out_dir, crop_width=512, crop_height=512), show_progress=False)
+    assert r3.errors == 1 and any("stem_collision" in d["error"] for d in r3.error_details)

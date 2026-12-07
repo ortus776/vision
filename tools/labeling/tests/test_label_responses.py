@@ -14,6 +14,7 @@ from tools.labeling.stages.label_responses import (
     build_instructions,
     build_schema,
     evaluate_against_labeled_dir,
+    import_batch_results,
     run_label_responses,
     to_x_anylabeling_json,
 )
@@ -263,3 +264,120 @@ def test_evaluate_against_labeled_dir_metrics(tmp_path: Path) -> None:
     m50, m75 = res["bbox_metrics"]
     assert m50["tp"] == 2 and m50["fp"] == 1 and m50["fn"] == 0
     assert m75["tp"] == 1 and m75["fp"] == 2 and m75["fn"] == 1
+
+
+def test_batch_sharding_splits_by_size_and_imports_results(tmp_path: Path) -> None:
+    images_dir = tmp_path / "keep"
+    images_dir.mkdir()
+    rules_path = tmp_path / "rules.md"
+    rules_path.write_text("# Rules\nLabel living players.", encoding="utf-8")
+
+    for name in ("01_ok.png", "02_blur.png", "03_err.png", "04_existing.png"):
+        Image.new("RGB", (64, 64), color=(20, 40, 60)).save(images_dir / name, format="PNG")
+
+    # Export with tiny max size (~1 KB) so each image gets its own shard
+    batch_base = tmp_path / "batch_requests.jsonl"
+    export_cfg = LabelResponsesConfig(
+        images_dir=images_dir,
+        rules_path=rules_path,
+        dry_run_batch=True,
+        batch_output=batch_base,
+        batch_max_mb=0.001,
+    )
+    export_stats = run_label_responses(export_cfg, show_progress=False)
+    assert export_stats.processed == 4
+    assert len(export_stats.batch_files) == 4
+    assert Path(export_stats.batch_files[0]).name == "batch_requests_part001.jsonl"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # Pre-create existing annotation for 04_existing.png to verify skip behavior
+    (images_dir / "04_existing.json").write_text('{"shapes": []}', encoding="utf-8")
+
+    # Simulate OpenAI Batch API output JSONL for /v1/responses
+    batch_out = tmp_path / "batch_output.jsonl"
+    rows = [
+        {
+            "custom_id": "01_ok.png",
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "model": "gpt-6.1-terra",
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "summary": []},
+                        {
+                            "type": "message",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": json.dumps(
+                                        {
+                                            "discard_frame": False,
+                                            "discard_reason": "",
+                                            "boxes": [
+                                                {"label": "player", "x_min": 250, "y_min": 250, "x_max": 750, "y_max": 750}
+                                            ],
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                    ],
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 60,
+                        "total_tokens": 560,
+                        "input_tokens_details": {"cached_tokens": 200},
+                    },
+                },
+            },
+            "error": None,
+        },
+        {
+            "custom_id": "02_blur.png",
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "model": "gpt-6.1-terra",
+                    "status": "completed",
+                    "output_text": json.dumps(
+                        {"discard_frame": True, "discard_reason": "motion blur", "boxes": []}
+                    ),
+                },
+            },
+            "error": None,
+        },
+        {
+            "custom_id": "03_err.png",
+            "response": {"status_code": 500, "body": {"error": "server_error"}},
+            "error": None,
+        },
+        {
+            "custom_id": "04_existing.png",
+            "response": {"status_code": 200, "body": {"status": "completed", "output_text": "{}"}},
+            "error": None,
+        },
+    ]
+    batch_out.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    preview_path = tmp_path / "batch_preview.png"
+    import_cfg = LabelResponsesConfig(
+        images_dir=images_dir,
+        rules_path=rules_path,
+        preview_path=preview_path,
+    )
+    imp_stats = import_batch_results([batch_out], import_cfg, show_progress=False)
+    assert imp_stats.processed == 1
+    assert imp_stats.failed == 1
+    assert imp_stats.errors == 1
+    assert imp_stats.skipped == 1
+    assert imp_stats.boxes == 1
+    assert imp_stats.input_tokens == 500 and imp_stats.cached_tokens == 200
+
+    ok_doc = json.loads((images_dir / "01_ok.json").read_text(encoding="utf-8"))
+    assert ok_doc["shapes"][0]["points"] == [[16.0, 16.0], [48.0, 48.0]]
+    assert ok_doc["flags"]["batch"] is True and ok_doc["flags"]["auto_labeled"] is True
+    blur_doc = json.loads((images_dir / "02_blur.json").read_text(encoding="utf-8"))
+    assert blur_doc["checked"] == "failed"
+    assert not (images_dir / "03_err.json").exists()
+    assert preview_path.is_file()

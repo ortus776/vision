@@ -9,8 +9,9 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
+import pytest
 
-from tools.labeling.pipeline import PipelineConfig, run_pipeline
+from tools.labeling.pipeline import PipelineConfig, pipeline_has_errors, run_pipeline
 
 
 def _make_scene(seed: int, size: tuple[int, int]) -> Image.Image:
@@ -173,3 +174,78 @@ def test_pipeline_skip_dedup_option(tmp_path: Path) -> None:
     assert results["stages_executed"] == ["downscale", "crop"]
     assert "deduplicate" not in results["reports"]
     assert len(list((work_dir / "02_crops").glob("*.png"))) == 2
+
+
+def test_pipeline_skip_labeled_dir_dry_run_guard_and_fresh_crop_routing(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    work_dir = tmp_path / "work"
+    labeled_dir = tmp_path / "labeled_crops"
+    rules_path = tmp_path / "rules.md"
+    raw_dir.mkdir()
+    labeled_dir.mkdir()
+    rules_path.write_text("# Rules", encoding="utf-8")
+
+    _make_scene(11, (1920, 1080)).save(raw_dir / "01_already.jpg")
+    _make_scene(12, (1920, 1080)).save(raw_dir / "02_new.jpg")
+    (labeled_dir / "01_already.json").write_text('{"shapes": []}', encoding="utf-8")
+
+    # Guard: filter dry_run + label must fail explicitly instead of labeling unfiltered crops
+    with pytest.raises(ValueError, match="filter_action='dry_run'"):
+        run_pipeline(
+            PipelineConfig(
+                raw_dir=raw_dir,
+                work_dir=work_dir,
+                rules_path=rules_path,
+                stages=["filter", "label"],
+                filter_action="dry_run",
+            ),
+            show_progress=False,
+        )
+
+    # skip_labeled_dir skips 01_already in both filter and label (only 02_new calls APIs)
+    dec_client = MockDecisionsClient({0: (0.95, 0.01)})
+    resp_client = MockResponsesClient()
+    res = run_pipeline(
+        PipelineConfig(
+            raw_dir=raw_dir,
+            work_dir=work_dir,
+            rules_path=rules_path,
+            skip_dedup=True,
+            skip_labeled_dir=labeled_dir,
+            decision_concurrency=1,
+            label_concurrency=1,
+        ),
+        decision_client=dec_client,
+        responses_client=resp_client,
+        show_progress=False,
+    )
+    assert not pipeline_has_errors(res)
+    assert res["reports"]["filter"]["skipped_labeled"] == 1
+    assert res["reports"]["filter"]["api_calls"] == 1
+    assert resp_client.count == 1
+    assert (work_dir / "03_filtered" / "keep" / "02_new.json").is_file()
+
+    # Running crop+label with new crop_size=512 (without filter) must label fresh 02_crops, not stale 640x640 keep/
+    resp_client2 = MockResponsesClient()
+    run_pipeline(
+        PipelineConfig(
+            raw_dir=raw_dir,
+            work_dir=work_dir,
+            rules_path=rules_path,
+            stages=["crop", "label"],
+            crop_width=512,
+            crop_height=512,
+            skip_labeled_dir=labeled_dir,
+            label_concurrency=1,
+        ),
+        responses_client=resp_client2,
+        show_progress=False,
+    )
+    # 01_already skipped by skip_labeled_dir; 02_new in 02_crops is freshly labeled at 512x512
+    assert resp_client2.count == 1
+    doc = json.loads((work_dir / "02_crops" / "02_new.json").read_text(encoding="utf-8"))
+    assert doc["imageWidth"] == 512 and doc["imageHeight"] == 512
+
+    assert pipeline_has_errors({"reports": {"crop": {"errors": 1}}}) is True
+    assert pipeline_has_errors({"reports": {"deduplicate": {"errors": [{"file": "x"}]}}}) is True
+    assert pipeline_has_errors({"reports": {"crop": {"errors": 0, "verified_bad_size": 1}}}) is True

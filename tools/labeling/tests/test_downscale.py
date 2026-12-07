@@ -92,3 +92,16 @@ def test_run_downscale_saves_lossless_png_and_skips_ineligible(tmp_path: Path) -
     report2 = run_downscale(cfg, show_progress=False)
     assert report2.saved == 0
     assert report2.skipped_existing == 2
+
+
+def test_downscale_reports_stem_collision_without_racing(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "downscaled"
+    raw_dir.mkdir()
+    Image.new("RGB", (1920, 1080), color=(10, 20, 30)).save(raw_dir / "dup.jpg")
+    Image.new("RGB", (1920, 1080), color=(40, 50, 60)).save(raw_dir / "dup.png")
+
+    report = run_downscale(DownscaleConfig(input_dir=raw_dir, output_dir=out_dir, workers=2), show_progress=False)
+    assert report.saved == 1
+    assert report.errors == 1
+    assert any("stem_collision" in d["error"] for d in report.error_details)

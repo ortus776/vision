@@ -17,8 +17,11 @@ from tqdm import tqdm
 
 from tools.labeling.common import (
     DEFAULT_DATA_ROOT,
+    config_from_args,
     find_annotations,
     list_images,
+    open_rgb_image,
+    preview_figure,
     transfer_file_with_annotations,
     write_json_atomic,
 )
@@ -63,7 +66,6 @@ class ImageRecord:
     size_bytes: int
     has_annotation: bool
     annotations: list[Path]
-    hash_hex: str
     hash_bits: np.ndarray
 
 
@@ -115,34 +117,20 @@ def compute_image_records(
 
     records: list[ImageRecord] = []
     errors: list[dict[str, str]] = []
-
-    iterator = tqdm(
+    for path in tqdm(
         image_paths,
         desc=f"Stage 3: Compute {hash_method} (size={hash_size})",
         unit="img",
         disable=not show_progress,
-    )
-    for path in iterator:
+    ):
         try:
-            size_bytes = path.stat().st_size
             anns = find_annotations(path)
             with Image.open(path) as raw:
                 img = ImageOps.exif_transpose(raw)
                 w, h = img.size
-                ih = hash_fn(img, hash_size=hash_size)
+                bits = hash_fn(img, hash_size=hash_size).hash.flatten().astype(bool)
             records.append(
-                ImageRecord(
-                    path=path,
-                    filename=path.name,
-                    width=w,
-                    height=h,
-                    pixels=w * h,
-                    size_bytes=size_bytes,
-                    has_annotation=len(anns) > 0,
-                    annotations=anns,
-                    hash_hex=str(ih),
-                    hash_bits=ih.hash.flatten().astype(bool),
-                )
+                ImageRecord(path, path.name, w, h, w * h, path.stat().st_size, bool(anns), anns, bits)
             )
         except Exception as exc:
             errors.append({"file": path.name, "error": str(exc)})
@@ -161,14 +149,8 @@ def find_duplicate_pairs(
 
     sorted_recs = sorted(
         records,
-        key=lambda r: (
-            not r.has_annotation,
-            -r.pixels,
-            -r.size_bytes,
-            r.filename.lower(),
-        ),
+        key=lambda r: (not r.has_annotation, -r.pixels, -r.size_bytes, r.filename.lower()),
     )
-
     bits = np.vstack([r.hash_bits for r in sorted_recs])
     n, num_bits = bits.shape
     x = bits.astype(np.float32) * 2.0 - 1.0
@@ -176,12 +158,10 @@ def find_duplicate_pairs(
     neighbors: list[list[tuple[int, int]]] = [[] for _ in range(n)]
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
-        dot = x[start:end] @ x.T
-        dists = np.rint((num_bits - dot) * 0.5).astype(np.int32)
+        dists = np.rint((num_bits - (x[start:end] @ x.T)) * 0.5).astype(np.int32)
         rows, cols = np.where(dists <= max_hamming_dist)
         for r, c in zip(rows, cols):
-            i = start + int(r)
-            j = int(c)
+            i, j = start + int(r), int(c)
             if j > i:
                 neighbors[i].append((j, int(dists[r, c])))
 
@@ -207,47 +187,30 @@ def _save_preview(
 ) -> None:
     if not pairs:
         return
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     if mode == "borderline":
         selected = sorted(pairs, key=lambda p: p[2], reverse=True)[:count]
     elif mode == "exact":
         selected = sorted(pairs, key=lambda p: p[2])[:count]
     else:
-        rng = random.Random(seed)
-        selected = rng.sample(pairs, min(count, len(pairs)))
+        selected = random.Random(seed).sample(pairs, min(count, len(pairs)))
 
-    n_rows = len(selected)
-    fig, axes = plt.subplots(n_rows, 2, figsize=(12, 3.6 * n_rows))
-    if n_rows == 1:
-        axes = [axes]
+    with preview_figure(len(selected), 2, (12, 3.6 * len(selected)), preview_path) as grid:
+        for ax_row, (keep_rec, dup_rec, dist) in zip(grid, selected):
+            ax_row[0].imshow(open_rgb_image(keep_rec.path))
+            ax_row[0].set_title(
+                f"KEEP: {keep_rec.filename}\n{keep_rec.width}x{keep_rec.height} | ann={keep_rec.has_annotation}",
+                fontsize=9,
+                color="green",
+            )
+            ax_row[0].axis("off")
 
-    for ax_row, (keep_rec, dup_rec, dist) in zip(axes, selected):
-        with Image.open(keep_rec.path) as im_keep:
-            ax_row[0].imshow(ImageOps.exif_transpose(im_keep))
-        ax_row[0].set_title(
-            f"KEEP: {keep_rec.filename}\n{keep_rec.width}x{keep_rec.height} | ann={keep_rec.has_annotation}",
-            fontsize=9,
-            color="green",
-        )
-        ax_row[0].axis("off")
-
-        with Image.open(dup_rec.path) as im_dup:
-            ax_row[1].imshow(ImageOps.exif_transpose(im_dup))
-        ax_row[1].set_title(
-            f"DUP (dist={dist}): {dup_rec.filename}\n{dup_rec.width}x{dup_rec.height} | ann={dup_rec.has_annotation}",
-            fontsize=9,
-            color="crimson",
-        )
-        ax_row[1].axis("off")
-
-    preview_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    fig.savefig(preview_path, dpi=120)
-    plt.close(fig)
+            ax_row[1].imshow(open_rgb_image(dup_rec.path))
+            ax_row[1].set_title(
+                f"DUP (dist={dist}): {dup_rec.filename}\n{dup_rec.width}x{dup_rec.height} | ann={dup_rec.has_annotation}",
+                fontsize=9,
+                color="crimson",
+            )
+            ax_row[1].axis("off")
 
 
 def run_deduplicate(cfg: DeduplicateConfig, *, show_progress: bool = True) -> DeduplicateReport:
@@ -260,31 +223,16 @@ def run_deduplicate(cfg: DeduplicateConfig, *, show_progress: bool = True) -> De
         all_images = all_images[: cfg.limit]
 
     records, errors = compute_image_records(
-        all_images,
-        hash_method=cfg.hash_method,
-        hash_size=cfg.hash_size,
-        show_progress=show_progress,
+        all_images, hash_method=cfg.hash_method, hash_size=cfg.hash_size, show_progress=show_progress
     )
-    raw_pairs = find_duplicate_pairs(
-        records,
-        max_hamming_dist=cfg.max_hamming_dist,
-        chunk_size=cfg.chunk_size,
-    )
+    raw_pairs = find_duplicate_pairs(records, max_hamming_dist=cfg.max_hamming_dist, chunk_size=cfg.chunk_size)
 
     if cfg.preview_path and raw_pairs:
-        _save_preview(
-            raw_pairs,
-            cfg.preview_path,
-            mode=cfg.preview_mode,
-            count=cfg.preview_count,
-            seed=cfg.seed,
-        )
+        _save_preview(raw_pairs, cfg.preview_path, mode=cfg.preview_mode, count=cfg.preview_count, seed=cfg.seed)
 
     dist_hist: Counter[str] = Counter()
     pair_entries: list[DuplicatePair] = []
-    processed_imgs = 0
-    processed_anns = 0
-    skipped_ann = 0
+    processed_imgs = processed_anns = skipped_ann = 0
 
     for keep_rec, dup_rec, dist in raw_pairs:
         dist_hist[str(dist)] += 1
@@ -299,22 +247,15 @@ def run_deduplicate(cfg: DeduplicateConfig, *, show_progress: bool = True) -> De
             dup_annotated=dup_rec.has_annotation,
             hamming_dist=dist,
         )
-
         if dup_rec.has_annotation and not cfg.include_annotated:
             skipped_ann += 1
             entry.action_taken = "skipped_annotated"
-            pair_entries.append(entry)
-            continue
-
-        if cfg.action == "dry_run":
+        elif cfg.action == "dry_run":
             entry.action_taken = "dry_run"
         elif cfg.action == "move":
             if dup_rec.path.exists():
                 _, moved_anns = transfer_file_with_annotations(
-                    dup_rec.path,
-                    cfg.duplicates_dir,
-                    action="move",
-                    include_annotations=cfg.include_annotated,
+                    dup_rec.path, cfg.duplicates_dir, action="move", include_annotations=cfg.include_annotated
                 )
                 processed_imgs += 1
                 processed_anns += len(moved_anns)
@@ -331,7 +272,6 @@ def run_deduplicate(cfg: DeduplicateConfig, *, show_progress: bool = True) -> De
             entry.action_taken = "deleted"
         else:
             raise ValueError(f"Unsupported action: {cfg.action!r}")
-
         pair_entries.append(entry)
 
     report = DeduplicateReport(
@@ -352,67 +292,36 @@ def run_deduplicate(cfg: DeduplicateConfig, *, show_progress: bool = True) -> De
         pairs=[asdict(p) for p in pair_entries],
         errors=errors,
     )
-
-    report_path = cfg.report_path or (cfg.duplicates_dir / "deduplicate_report.json")
-    write_json_atomic(report_path, asdict(report))
+    write_json_atomic(cfg.report_path or (cfg.duplicates_dir / "deduplicate_report.json"), asdict(report))
     return report
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 3 (optional): Perceptual-hash deduplication.")
-    p.add_argument(
-        "--input-dir",
-        type=Path,
-        default=DEFAULT_DATA_ROOT / "pipeline" / "02_crops",
-        help="Directory with cropped images to deduplicate.",
-    )
-    p.add_argument(
-        "--duplicates-dir",
-        type=Path,
-        default=DEFAULT_DATA_ROOT / "pipeline" / "02_duplicates",
-        help="Destination folder for moved duplicates.",
-    )
+    p.add_argument("--input-dir", type=Path, default=DEFAULT_DATA_ROOT / "pipeline" / "02_crops")
+    p.add_argument("--duplicates-dir", type=Path, default=DEFAULT_DATA_ROOT / "pipeline" / "02_duplicates")
     p.add_argument("--hash-method", choices=("phash", "dhash", "ahash", "whash"), default="phash")
-    p.add_argument("--hash-size", type=int, default=8, help="Hash grid size (default: 8 -> 64 bits).")
-    p.add_argument("--max-hamming-dist", type=int, default=4, help="Max Hamming distance for duplicates.")
+    p.add_argument("--hash-size", type=int, default=8)
+    p.add_argument("--max-hamming-dist", type=int, default=4)
     p.add_argument("--action", choices=("move", "delete", "dry_run"), default="move")
-    p.add_argument(
-        "--include-annotated",
-        action="store_true",
-        help="Also move/delete duplicates that already have annotation files.",
-    )
-    p.add_argument("--limit", type=int, default=0, help="Limit images scanned (0 = all).")
-    p.add_argument("--report", type=Path, default=None, help="Path for JSON report.")
-    p.add_argument("--preview", type=Path, default=None, help="Optional duplicate pairs preview PNG.")
+    p.add_argument("--include-annotated", action="store_true")
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--report", dest="report_path", type=Path, default=None)
+    p.add_argument("--preview", dest="preview_path", type=Path, default=None)
     p.add_argument("--preview-mode", choices=("borderline", "exact", "random"), default="borderline")
     p.add_argument("--preview-count", type=int, default=8)
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    cfg = DeduplicateConfig(
-        input_dir=args.input_dir,
-        duplicates_dir=args.duplicates_dir,
-        hash_method=args.hash_method,
-        hash_size=args.hash_size,
-        max_hamming_dist=args.max_hamming_dist,
-        action=args.action,
-        include_annotated=args.include_annotated,
-        limit=args.limit,
-        report_path=args.report,
-        preview_path=args.preview,
-        preview_count=args.preview_count,
-        preview_mode=args.preview_mode,
-    )
-    report = run_deduplicate(cfg)
+    report = run_deduplicate(config_from_args(DeduplicateConfig, parse_args(argv)))
     print(
         f"\n[Stage 3: Deduplicate ({report.hash_method}, dist<={report.max_hamming_dist})] "
         f"found={report.total_found} | duplicates={report.duplicates_found} | "
         f"processed={report.processed_images} ({report.action}) | "
         f"skipped_annotated={report.skipped_annotated_duplicates} | unique_remaining={report.unique_remaining}"
     )
-    return 0
+    return 0 if report.corrupted == 0 else 1
 
 
 if __name__ == "__main__":

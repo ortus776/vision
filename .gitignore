@@ -6,12 +6,12 @@
 *.user
 *.suo
 
-# Runtime data and models
+# Runtime data, local reports, and models
 /data/raw/
 /data/prepared/
 /data/performance/
 /data/labeling/
-/reports/runs/
+/reports/
 /models/*.onnx
 /models/*.pt
 
@@ -25,9 +25,6 @@
 __pycache__/
 *.py[cod]
 
-# Local Python environment used by the inference documentation.
+# Local environments and personal onboarding guide
 /.venv-inference/
-CODE_GUIDE.md
-README.md
-/reports/
-/docs/
+/CODE_GUIDE.md

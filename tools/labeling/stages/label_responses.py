@@ -11,26 +11,41 @@ import os
 from pathlib import Path
 import random
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
-import openai
-from openai import AsyncOpenAI
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from tqdm import tqdm
 
 from tools.labeling.common import (
     DEFAULT_DATA_ROOT,
     DEFAULT_RULES_PATH,
+    ImageDetail,
+    binary_prf,
+    collect_labeled_stems,
+    config_from_args,
     encode_image_data_uri,
     list_images,
     load_env,
+    normalize_classes,
+    normalize_shape_box,
     open_rgb_image,
+    preview_figure,
+    read_image_size,
+    read_jsonl,
     write_json_atomic,
+)
+from tools.labeling.openai_utils import (
+    accumulate_usage,
+    call_with_retries,
+    managed_openai_client,
+    run_concurrent_with_warmup,
 )
 
 ReasoningEffort = Literal["low", "medium", "high"]
-ImageDetail = Literal["low", "high", "auto", "original"]
+
+_NON_LABELING_SECTION_RE = re.compile(
+    r"(?ms)^##\s+[^\n]*(?:горячие\s+клавиши|hotkeys|x-anylabeling)[^\n]*\n.*?(?=^##\s+|\Z)"
+)
 
 
 @dataclass
@@ -47,8 +62,11 @@ class LabelResponsesConfig:
     concurrency: int = 5
     limit: int = 0
     overwrite: bool = False
+    skip_labeled_dir: Path | None = None
     dry_run_batch: bool = False
     batch_output: Path | None = None
+    batch_max_mb: float = 150.0
+    import_batch_results: list[Path] = field(default_factory=list)
     timeout: float = 180.0
     max_retries: int = 4
     report_path: Path | None = None
@@ -73,17 +91,8 @@ class LabelStats:
     cached_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    batch_files: list[str] = field(default_factory=list)
     error_details: list[dict[str, str]] = field(default_factory=list)
-
-
-def normalize_classes(raw_classes: list[str]) -> list[str]:
-    """Flatten comma/space-separated class names while preserving order."""
-    classes = list(
-        dict.fromkeys(c.strip() for item in raw_classes for c in item.split(",") if c.strip())
-    )
-    if not classes:
-        raise ValueError("At least one class label must be specified.")
-    return classes
 
 
 def build_schema(classes: list[str]) -> type[BaseModel]:
@@ -113,11 +122,6 @@ def build_schema(classes: list[str]) -> type[BaseModel]:
             Field(description="Список боксов (0..1000); [] если discard_frame == true"),
         ),
     )
-
-
-_NON_LABELING_SECTION_RE = re.compile(
-    r"(?ms)^##\s+[^\n]*(?:горячие\s+клавиши|hotkeys|x-anylabeling)[^\n]*\n.*?(?=^##\s+|\Z)"
-)
 
 
 def strip_non_labeling_sections(rules_text: str) -> str:
@@ -168,13 +172,10 @@ def build_user_input(
 def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
     ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
-    inter = iw * ih
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     if inter <= 0.0:
         return 0.0
-    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
-    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
-    union = area_a + area_b - inter
+    union = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1]) + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter
     return inter / union if union > 0.0 else 0.0
 
 
@@ -239,64 +240,59 @@ def to_x_anylabeling_json(
     return doc, len(shapes)
 
 
-def is_retryable(exc: Exception) -> bool:
-    if isinstance(
-        exc,
-        (
-            openai.RateLimitError,
-            openai.APITimeoutError,
-            openai.APIConnectionError,
-            openai.InternalServerError,
-            TimeoutError,
-        ),
-    ):
-        return True
-    if isinstance(exc, openai.APIStatusError):
-        return exc.status_code in (408, 409, 429) or exc.status_code >= 500
-    return False
+def _record_saved_annotation(
+    img_path: Path,
+    out_path: Path,
+    doc: dict[str, Any],
+    box_count: int,
+    stats: LabelStats,
+    labeled_pairs: list[tuple[Path, Path]],
+) -> None:
+    labeled_pairs.append((img_path, out_path))
+    stats.boxes += box_count
+    if doc["checked"] == "failed":
+        stats.failed += 1
+    else:
+        stats.processed += 1
 
 
-async def request_with_retries(
+def _finalize_run(
+    stats: LabelStats,
+    out_dir: Path,
+    cfg: LabelResponsesConfig,
+    labeled_pairs: Sequence[tuple[Path, Path]] = (),
+) -> None:
+    write_json_atomic(cfg.report_path or (out_dir / "label_responses_report.json"), asdict(stats))
+    if cfg.preview_path and labeled_pairs:
+        render_bbox_preview(list(labeled_pairs), cfg.preview_path, count=cfg.preview_count, seed=cfg.seed)
+
+
+async def _request_annotation(
     client: Any,
     *,
-    model: str,
+    cfg: LabelResponsesConfig,
     instructions: str,
     user_input: list[dict[str, Any]],
-    reasoning: str,
     schema: type[BaseModel],
     name: str,
-    max_retries: int = 4,
 ) -> tuple[BaseModel, Any]:
-    for attempt in range(max_retries + 1):
-        try:
-            resp = await client.responses.parse(
-                model=model,
-                instructions=instructions,
-                input=user_input,
-                reasoning={"effort": reasoning},
-                text_format=schema,
-            )
-            parsed = resp.output_parsed
-            if parsed is None:
-                if resp.output_text:
-                    parsed = schema.model_validate_json(resp.output_text)
-                else:
-                    raise RuntimeError(f"Empty model response (status={resp.status})")
-            return parsed, resp.usage
-        except Exception as exc:
-            if not is_retryable(exc) or attempt >= max_retries:
-                raise
-            headers = getattr(getattr(exc, "response", None), "headers", None) or {}
-            try:
-                retry_after = float(headers.get("retry-after", 0) or 0)
-            except ValueError:
-                retry_after = 0.0
-            delay = max(min(2.0 * (2**attempt), 60.0) + random.uniform(0.0, 1.0), retry_after)
-            tqdm.write(
-                f"[WARN] {name}: {type(exc).__name__} — retry {attempt + 1}/{max_retries} in {delay:.1f}s"
-            )
-            await asyncio.sleep(delay)
-    raise RuntimeError("Unreachable")
+    async def _call() -> tuple[BaseModel, Any]:
+        resp = await client.responses.parse(
+            model=cfg.model,
+            instructions=instructions,
+            input=user_input,
+            reasoning={"effort": cfg.reasoning},
+            text_format=schema,
+        )
+        parsed = resp.output_parsed
+        if parsed is None:
+            if resp.output_text:
+                parsed = schema.model_validate_json(resp.output_text)
+            else:
+                raise RuntimeError(f"Empty model response (status={resp.status})")
+        return parsed, resp.usage
+
+    return await call_with_retries(_call, name=name, max_retries=cfg.max_retries)
 
 
 def render_bbox_preview(
@@ -309,63 +305,53 @@ def render_bbox_preview(
     """Render annotated bounding boxes onto a PNG contact sheet for visual QA."""
     if not pairs:
         return
-    import matplotlib
-
-    matplotlib.use("Agg")
     import matplotlib.patches as patches
-    import matplotlib.pyplot as plt
 
-    rng = random.Random(seed)
-    chosen = rng.sample(pairs, min(count, len(pairs)))
+    chosen = random.Random(seed).sample(pairs, min(count, len(pairs)))
     cols = min(3, len(chosen))
     rows = (len(chosen) + cols - 1) // cols
 
-    fig, axes = plt.subplots(rows, cols, figsize=(5.5 * cols, 5.5 * rows))
-    if rows == 1 and cols == 1:
-        axes_list = [axes]
-    else:
-        axes_list = list(axes.flat)
+    with preview_figure(rows, cols, (5.5 * cols, 5.5 * rows), preview_path) as grid:
+        axes_list = [ax for row in grid for ax in row]
+        for ax, (img_path, json_path) in zip(axes_list, chosen):
+            doc = json.loads(json_path.read_text(encoding="utf-8"))
+            ax.imshow(open_rgb_image(img_path))
+            shapes = doc.get("shapes", [])
+            for shape in shapes:
+                parsed = normalize_shape_box(shape)
+                if parsed is None:
+                    continue
+                label, (x1, y1, x2, y2) = parsed
+                ax.add_patch(
+                    patches.Rectangle((x1, y1), x2 - x1, y2 - y1, linewidth=2, edgecolor="lime", facecolor="none")
+                )
+                ax.text(x1, max(0, y1 - 4), label, color="lime", fontsize=8, backgroundcolor="black")
+            status = "FAILED" if doc.get("checked") == "failed" else f"boxes={len(shapes)}"
+            ax.set_title(f"{img_path.name}\n{status}", fontsize=9)
+            ax.axis("off")
+        for ax in axes_list[len(chosen) :]:
+            ax.axis("off")
 
-    for ax, (img_path, json_path) in zip(axes_list, chosen):
-        img = open_rgb_image(img_path)
-        doc = json.loads(json_path.read_text(encoding="utf-8"))
-        ax.imshow(img)
-        shapes = doc.get("shapes", [])
-        for shape in shapes:
-            pts = shape.get("points", [])
-            if len(pts) != 2:
+
+def _extract_response_text(body: dict[str, Any]) -> str:
+    """Extract structured JSON text from a raw /v1/responses HTTP response body."""
+    if isinstance(body.get("output_text"), str) and body["output_text"].strip():
+        return body["output_text"]
+    texts: list[str] = []
+    for item in body.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
                 continue
-            (px1, py1), (px2, py2) = pts
-            x1, x2 = min(px1, px2), max(px1, px2)
-            y1, y2 = min(py1, py2), max(py1, py2)
-            rect = patches.Rectangle(
-                (x1, y1),
-                x2 - x1,
-                y2 - y1,
-                linewidth=2,
-                edgecolor="lime",
-                facecolor="none",
-            )
-            ax.add_patch(rect)
-            ax.text(
-                x1,
-                max(0, y1 - 4),
-                str(shape.get("label", "")),
-                color="lime",
-                fontsize=8,
-                backgroundcolor="black",
-            )
-        status = "FAILED" if doc.get("checked") == "failed" else f"boxes={len(shapes)}"
-        ax.set_title(f"{img_path.name}\n{status}", fontsize=9)
-        ax.axis("off")
-
-    for ax in axes_list[len(chosen) :]:
-        ax.axis("off")
-
-    preview_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    fig.savefig(preview_path, dpi=120)
-    plt.close(fig)
+            ptype = part.get("type")
+            if ptype == "refusal":
+                raise RuntimeError(f"Model refusal: {part.get('refusal', '')}")
+            if ptype in ("output_text", "text") and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+    if texts:
+        return "".join(texts)
+    raise RuntimeError(f"Empty model response (status={body.get('status')})")
 
 
 def write_batch_jsonl(
@@ -376,113 +362,167 @@ def write_batch_jsonl(
     stats: LabelStats,
     *,
     show_progress: bool = True,
-) -> Path:
-    """Export Responses API batch requests JSONL for OpenAI Batch API."""
+) -> list[Path]:
+    """Atomically export sharded Responses API batch JSONL files (< batch_max_mb each)."""
+    if cfg.batch_max_mb <= 0:
+        raise ValueError(f"batch_max_mb must be positive, got {cfg.batch_max_mb}")
     from openai.lib._pydantic import to_strict_json_schema
 
     strict_schema = to_strict_json_schema(schema)
     out_path = cfg.batch_output or (cfg.images_dir / "batch_requests.jsonl")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    max_bytes = int(cfg.batch_max_mb * 1024 * 1024)
 
-    with (
-        out_path.open("w", encoding="utf-8") as fh,
-        tqdm(total=len(images), desc="Stage 5: Batch JSONL", unit="img", disable=not show_progress) as pbar,
-    ):
-        for path in images:
-            try:
-                width, height, data_uri = encode_image_data_uri(path)
-                req = {
-                    "custom_id": path.name,
-                    "method": "POST",
-                    "url": "/v1/responses",
-                    "body": {
-                        "model": cfg.model,
-                        "instructions": instructions,
-                        "input": build_user_input(width, height, data_uri, detail=cfg.detail),
-                        "reasoning": {"effort": cfg.reasoning},
-                        "text": {
-                            "format": {
-                                "type": "json_schema",
-                                "name": "FrameAnnotation",
-                                "strict": True,
-                                "schema": strict_schema,
-                            }
-                        },
-                    },
-                }
-                fh.write(json.dumps(req, ensure_ascii=False) + "\n")
-                stats.processed += 1
-            except Exception as exc:
-                stats.errors += 1
-                stats.error_details.append({"file": path.name, "error": str(exc)})
-                tqdm.write(f"[ERROR] {path.name}: {exc}")
-            pbar.update(1)
+    tmp_shards: list[Path] = []
+    fh: Any = None
+    shard_bytes = 0
 
-    return out_path
+    def _open_new_shard() -> None:
+        nonlocal fh, shard_bytes
+        if fh is not None:
+            fh.close()
+        idx = len(tmp_shards) + 1
+        tmp = out_path.with_name(f".{out_path.stem}_part{idx:03d}{out_path.suffix}.tmp")
+        tmp_shards.append(tmp)
+        fh = tmp.open("wb")
+        shard_bytes = 0
 
-
-async def _process_image(
-    path: Path,
-    out_dir: Path,
-    client: Any,
-    cfg: LabelResponsesConfig,
-    instructions: str,
-    schema: type[BaseModel],
-    stats: LabelStats,
-    pbar: tqdm,
-    labeled_pairs: list[tuple[Path, Path]],
-) -> None:
     try:
-        width, height, data_uri = await asyncio.to_thread(encode_image_data_uri, path)
-        ann, usage = await request_with_retries(
-            client,
-            model=cfg.model,
-            instructions=instructions,
-            user_input=build_user_input(width, height, data_uri, detail=cfg.detail),
-            reasoning=cfg.reasoning,
-            schema=schema,
-            name=path.name,
-            max_retries=cfg.max_retries,
-        )
+        _open_new_shard()
+        with tqdm(total=len(images), desc="Stage 5: Batch JSONL", unit="img", disable=not show_progress) as pbar:
+            for path in images:
+                try:
+                    width, height, data_uri = encode_image_data_uri(path)
+                    req = {
+                        "custom_id": path.name,
+                        "method": "POST",
+                        "url": "/v1/responses",
+                        "body": {
+                            "model": cfg.model,
+                            "instructions": instructions,
+                            "input": build_user_input(width, height, data_uri, detail=cfg.detail),
+                            "reasoning": {"effort": cfg.reasoning},
+                            "text": {
+                                "format": {
+                                    "type": "json_schema",
+                                    "name": "FrameAnnotation",
+                                    "strict": True,
+                                    "schema": strict_schema,
+                                }
+                            },
+                        },
+                    }
+                    encoded = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
+                    if shard_bytes > 0 and shard_bytes + len(encoded) > max_bytes:
+                        _open_new_shard()
+                    fh.write(encoded)
+                    shard_bytes += len(encoded)
+                    stats.processed += 1
+                except Exception as exc:
+                    stats.errors += 1
+                    stats.error_details.append({"file": path.name, "error": str(exc)})
+                    tqdm.write(f"[ERROR] {path.name}: {exc}")
+                pbar.update(1)
+        if fh is not None:
+            fh.close()
+            fh = None
 
-        if usage:
-            stats.input_tokens += getattr(usage, "input_tokens", 0) or 0
-            stats.output_tokens += getattr(usage, "output_tokens", 0) or 0
-            stats.total_tokens += getattr(usage, "total_tokens", 0) or 0
-            details = getattr(usage, "input_tokens_details", None)
-            stats.cached_tokens += getattr(details, "cached_tokens", 0) or 0
-
-        provenance = {
-            "auto_labeled": True,
-            "model": cfg.model,
-            "reasoning": cfg.reasoning,
-            "detail": cfg.detail,
-        }
-        doc, box_count = to_x_anylabeling_json(
-            ann,
-            path.name,
-            width,
-            height,
-            min_box_px=cfg.min_box_px,
-            dedup_iou=cfg.dedup_iou,
-            provenance=provenance,
-        )
-        out_path = out_dir / f"{path.stem}.json"
-        await asyncio.to_thread(write_json_atomic, out_path, doc)
-        labeled_pairs.append((path, out_path))
-
-        stats.boxes += box_count
-        if doc["checked"] == "failed":
-            stats.failed += 1
+        final_paths: list[Path] = []
+        if len(tmp_shards) == 1:
+            os.replace(tmp_shards[0], out_path)
+            final_paths.append(out_path)
         else:
-            stats.processed += 1
-    except Exception as exc:
-        stats.errors += 1
-        stats.error_details.append({"file": path.name, "error": f"{type(exc).__name__}: {exc}"})
-        tqdm.write(f"[ERROR] {path.name}: {type(exc).__name__}: {exc}")
+            for idx, tmp in enumerate(tmp_shards, 1):
+                dst = out_path.with_name(f"{out_path.stem}_part{idx:03d}{out_path.suffix}")
+                os.replace(tmp, dst)
+                final_paths.append(dst)
+        stats.batch_files = [str(p.resolve()) for p in final_paths]
+        return final_paths
+    except Exception:
+        if fh is not None:
+            fh.close()
+        for tmp in tmp_shards:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        raise
 
-    pbar.update(1)
-    pbar.set_postfix(ok=stats.processed, skip=stats.skipped, failed=stats.failed, err=stats.errors)
+
+def import_batch_results(
+    batch_files: list[Path],
+    cfg: LabelResponsesConfig,
+    *,
+    show_progress: bool = True,
+) -> LabelStats:
+    """Import OpenAI Batch API output JSONL shard(s) into X-AnyLabeling .json annotations."""
+    if not cfg.images_dir.is_dir():
+        raise FileNotFoundError(f"Images directory not found: {cfg.images_dir}")
+    for bf in batch_files:
+        if not bf.is_file():
+            raise FileNotFoundError(f"Batch results file not found: {bf}")
+
+    out_dir = cfg.output_dir or cfg.images_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    schema = build_schema(normalize_classes(cfg.classes))
+
+    all_images = list_images(cfg.images_dir)
+    by_name = {p.name: p for p in all_images}
+    by_stem = {p.stem.lower(): p for p in all_images}
+    rows = [row for bf in batch_files for row in read_jsonl(bf)]
+
+    stats = LabelStats(
+        images_dir=str(cfg.images_dir.resolve()),
+        output_dir=str(out_dir.resolve()),
+        model=cfg.model,
+        reasoning=cfg.reasoning,
+        total=len(rows),
+        batch_files=[str(bf.resolve()) for bf in batch_files],
+    )
+    labeled_pairs: list[tuple[Path, Path]] = []
+
+    for row in tqdm(rows, desc="Stage 5: Import batch JSONL", unit="row", disable=not show_progress):
+        custom_id = str(row.get("custom_id") or "")
+        try:
+            img_path = by_name.get(custom_id) or by_stem.get(Path(custom_id).stem.lower())
+            if img_path is None:
+                raise FileNotFoundError(f"Image not found in {cfg.images_dir}: {custom_id}")
+
+            out_path = out_dir / f"{img_path.stem}.json"
+            if not cfg.overwrite and out_path.exists():
+                stats.skipped += 1
+                continue
+
+            if row.get("error"):
+                raise RuntimeError(f"Batch request error: {row['error']}")
+            resp = row.get("response") or {}
+            if resp.get("status_code") != 200:
+                raise RuntimeError(f"HTTP {resp.get('status_code')}: {resp.get('body')}")
+            body = resp.get("body") or {}
+            if body.get("error"):
+                raise RuntimeError(f"API error: {body['error']}")
+            if body.get("status") not in (None, "completed"):
+                raise RuntimeError(f"Incomplete response (status={body.get('status')})")
+
+            ann = schema.model_validate_json(_extract_response_text(body))
+            accumulate_usage(stats, body.get("usage"))
+            width, height = read_image_size(img_path)
+            provenance = {
+                "auto_labeled": True,
+                "batch": True,
+                "model": str(body.get("model") or cfg.model),
+                "reasoning": cfg.reasoning,
+                "detail": cfg.detail,
+            }
+            doc, box_count = to_x_anylabeling_json(
+                ann, img_path.name, width, height, min_box_px=cfg.min_box_px, dedup_iou=cfg.dedup_iou, provenance=provenance
+            )
+            write_json_atomic(out_path, doc)
+            _record_saved_annotation(img_path, out_path, doc, box_count, stats, labeled_pairs)
+        except Exception as exc:
+            stats.errors += 1
+            stats.error_details.append({"file": custom_id or "<unknown>", "error": f"{type(exc).__name__}: {exc}"})
+
+    _finalize_run(stats, out_dir, cfg, labeled_pairs)
+    return stats
 
 
 async def run_label_responses_async(
@@ -506,7 +546,12 @@ async def run_label_responses_async(
     instructions = build_instructions(cfg.rules_path.read_text(encoding="utf-8"), classes)
 
     all_images = list_images(cfg.images_dir)
-    pending = [p for p in all_images if cfg.overwrite or not (out_dir / f"{p.stem}.json").exists()]
+    skip_stems = collect_labeled_stems(cfg.skip_labeled_dir)
+    pending = [
+        p
+        for p in all_images
+        if p.stem.lower() not in skip_stems and (cfg.overwrite or not (out_dir / f"{p.stem}.json").exists())
+    ]
     stats = LabelStats(
         images_dir=str(cfg.images_dir.resolve()),
         output_dir=str(out_dir.resolve()),
@@ -520,55 +565,60 @@ async def run_label_responses_async(
 
     if cfg.dry_run_batch:
         write_batch_jsonl(pending, cfg, instructions, schema, stats, show_progress=show_progress)
-        report_path = cfg.report_path or (out_dir / "label_responses_report.json")
-        write_json_atomic(report_path, asdict(stats))
+        _finalize_run(stats, out_dir, cfg)
         return stats
 
     labeled_pairs: list[tuple[Path, Path]] = []
     if pending:
-        owns_client = client is None
-        if owns_client:
-            load_env()
-            resolved_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
-            if not resolved_key:
-                raise RuntimeError("OPENAI_API_KEY is not set (environment variable or .env).")
-            client = AsyncOpenAI(api_key=resolved_key, timeout=cfg.timeout, max_retries=0)
+        provenance = {
+            "auto_labeled": True,
+            "model": cfg.model,
+            "reasoning": cfg.reasoning,
+            "detail": cfg.detail,
+        }
+        async with managed_openai_client(client, api_key=api_key, timeout=cfg.timeout) as api_client:
 
-        try:
-            with tqdm(
-                total=len(pending),
-                desc="Stage 5: Auto-labeling (Responses API)",
-                unit="img",
-                disable=not show_progress,
-            ) as pbar:
-                pbar.set_postfix(ok=0, skip=stats.skipped, failed=0, err=0)
-                rest = pending
-                # Warm up Prompt Cache with the first frame before parallelizing
-                if cfg.concurrency > 1 and len(pending) > 1:
-                    await _process_image(
-                        pending[0], out_dir, client, cfg, instructions, schema, stats, pbar, labeled_pairs
+            async def _process_one(path: Path, pbar: tqdm) -> None:
+                try:
+                    width, height, data_uri = await asyncio.to_thread(encode_image_data_uri, path)
+                    ann, usage = await _request_annotation(
+                        api_client,
+                        cfg=cfg,
+                        instructions=instructions,
+                        user_input=build_user_input(width, height, data_uri, detail=cfg.detail),
+                        schema=schema,
+                        name=path.name,
                     )
-                    rest = pending[1:]
+                    accumulate_usage(stats, usage)
+                    doc, box_count = to_x_anylabeling_json(
+                        ann,
+                        path.name,
+                        width,
+                        height,
+                        min_box_px=cfg.min_box_px,
+                        dedup_iou=cfg.dedup_iou,
+                        provenance=provenance,
+                    )
+                    out_path = out_dir / f"{path.stem}.json"
+                    await asyncio.to_thread(write_json_atomic, out_path, doc)
+                    _record_saved_annotation(path, out_path, doc, box_count, stats, labeled_pairs)
+                except Exception as exc:
+                    stats.errors += 1
+                    stats.error_details.append({"file": path.name, "error": f"{type(exc).__name__}: {exc}"})
+                    tqdm.write(f"[ERROR] {path.name}: {type(exc).__name__}: {exc}")
+                pbar.update(1)
+                pbar.set_postfix(ok=stats.processed, skip=stats.skipped, failed=stats.failed, err=stats.errors)
 
-                sem = asyncio.Semaphore(max(1, cfg.concurrency))
+            await run_concurrent_with_warmup(
+                pending,
+                _process_one,
+                concurrency=cfg.concurrency,
+                desc="Stage 5: Auto-labeling (Responses API)",
+                show_progress=show_progress,
+                initial_postfix={"ok": 0, "skip": stats.skipped, "failed": 0, "err": 0},
+            )
 
-                async def worker(p: Path) -> None:
-                    async with sem:
-                        await _process_image(
-                            p, out_dir, client, cfg, instructions, schema, stats, pbar, labeled_pairs
-                        )
-
-                await asyncio.gather(*(worker(p) for p in rest))
-        finally:
-            if owns_client and hasattr(client, "close"):
-                await client.close()
-
-    report_path = cfg.report_path or (out_dir / "label_responses_report.json")
-    write_json_atomic(report_path, asdict(stats))
-
-    if cfg.preview_path and labeled_pairs:
-        render_bbox_preview(labeled_pairs, cfg.preview_path, count=cfg.preview_count, seed=cfg.seed)
-
+    _finalize_run(stats, out_dir, cfg, labeled_pairs)
     return stats
 
 
@@ -598,13 +648,12 @@ def _load_annotation_boxes(
     boxes: list[tuple[str, tuple[float, float, float, float]]] = []
     if not is_failed:
         for sh in doc["shapes"]:
-            pts = sh.get("points", [])
-            if len(pts) != 2:
+            parsed = normalize_shape_box(sh)
+            if parsed is None:
                 continue
-            (px1, py1), (px2, py2) = pts
-            raw_lbl = str(sh.get("label", ""))
+            raw_lbl, coords = parsed
             lbl = label_aliases.get(raw_lbl, raw_lbl) if label_aliases else raw_lbl
-            boxes.append((lbl, (min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2))))
+            boxes.append((lbl, coords))
     return is_failed, boxes
 
 
@@ -616,22 +665,18 @@ def evaluate_against_labeled_dir(
     label_aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate Stage 5 X-AnyLabeling JSON predictions against ground-truth JSONs by stem."""
-    gt_by_stem: dict[str, tuple[bool, list[tuple[str, tuple[float, float, float, float]]]]] = {}
-    for p in sorted(gt_dir.glob("*.json"), key=lambda x: x.name.lower()):
-        parsed = _load_annotation_boxes(p, label_aliases=label_aliases)
-        if parsed is not None:
-            gt_by_stem[p.stem] = parsed
+    gt_by_stem = {
+        p.stem: parsed
+        for p in sorted(gt_dir.glob("*.json"), key=lambda x: x.name.lower())
+        if (parsed := _load_annotation_boxes(p, label_aliases=label_aliases)) is not None
+    }
 
     paired: list[tuple[str, bool, list[Any], bool, list[Any]]] = []
     for p in sorted(pred_dir.glob("*.json"), key=lambda x: x.name.lower()):
-        if p.stem not in gt_by_stem:
-            continue
-        parsed = _load_annotation_boxes(p, label_aliases=label_aliases)
-        if parsed is None:
-            continue
-        gt_failed, gt_boxes = gt_by_stem[p.stem]
-        pred_failed, pred_boxes = parsed
-        paired.append((p.stem, gt_failed, gt_boxes, pred_failed, pred_boxes))
+        if p.stem in gt_by_stem and (parsed := _load_annotation_boxes(p, label_aliases=label_aliases)) is not None:
+            gt_failed, gt_boxes = gt_by_stem[p.stem]
+            pred_failed, pred_boxes = parsed
+            paired.append((p.stem, gt_failed, gt_boxes, pred_failed, pred_boxes))
 
     d_tp = sum(1 for _, gf, _, pf, _ in paired if gf and pf)
     d_fp = sum(1 for _, gf, _, pf, _ in paired if (not gf) and pf)
@@ -645,14 +690,15 @@ def evaluate_against_labeled_dir(
         for _, gt_failed, gt_boxes, _, pred_boxes in paired:
             if gt_failed:
                 continue
-            cand_pairs: list[tuple[float, int, int]] = []
-            for gi, (glbl, gbox) in enumerate(gt_boxes):
-                for pi, (plbl, pbox) in enumerate(pred_boxes):
-                    if glbl == plbl:
-                        iou = _box_iou(gbox, pbox)
-                        if iou >= thr:
-                            cand_pairs.append((iou, gi, pi))
-            cand_pairs.sort(reverse=True)
+            cand_pairs = sorted(
+                (
+                    (iou, gi, pi)
+                    for gi, (glbl, gbox) in enumerate(gt_boxes)
+                    for pi, (plbl, pbox) in enumerate(pred_boxes)
+                    if glbl == plbl and (iou := _box_iou(gbox, pbox)) >= thr
+                ),
+                reverse=True,
+            )
             used_gt: set[int] = set()
             used_pred: set[int] = set()
             for iou, gi, pi in cand_pairs:
@@ -663,9 +709,7 @@ def evaluate_against_labeled_dir(
             tp += len(used_gt)
             fp += len(pred_boxes) - len(used_pred)
             fn += len(gt_boxes) - len(used_gt)
-        prec = tp / (tp + fp) if (tp + fp) else 0.0
-        rec = tp / (tp + fn) if (tp + fn) else 0.0
-        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
+        prec, rec, f1 = binary_prf(tp, fp, fn)
         mean_iou = (sum(matched_ious) / len(matched_ious)) if matched_ious else 0.0
         iou_metrics.append(
             {
@@ -673,9 +717,9 @@ def evaluate_against_labeled_dir(
                 "tp": tp,
                 "fp": fp,
                 "fn": fn,
-                "precision": round(prec, 4),
-                "recall": round(rec, 4),
-                "f1": round(f1, 4),
+                "precision": prec,
+                "recall": rec,
+                "f1": f1,
                 "mean_matched_iou": round(mean_iou, 4),
             }
         )
@@ -706,19 +750,9 @@ def print_summary(stats: LabelStats) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 5: Auto-label crops via OpenAI Responses API -> X-AnyLabeling JSON.")
-    p.add_argument(
-        "--images-dir",
-        type=Path,
-        default=DEFAULT_DATA_ROOT / "pipeline" / "03_filtered" / "keep",
-        help="Directory with filtered crops.",
-    )
-    p.add_argument(
-        "--output-dir",
-        type=Path,
-        default=None,
-        help="Optional directory for .json annotations (default: alongside images in --images-dir).",
-    )
-    p.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH, help="Labeling rules markdown file.")
+    p.add_argument("--images-dir", type=Path, default=DEFAULT_DATA_ROOT / "pipeline" / "03_filtered" / "keep")
+    p.add_argument("--output-dir", type=Path, default=None, help="Output dir for .json (default: alongside images).")
+    p.add_argument("--rules", dest="rules_path", type=Path, default=DEFAULT_RULES_PATH, help="Labeling rules markdown.")
     p.add_argument("--model", default="gpt-6.1-terra", help="OpenAI Responses API model.")
     p.add_argument("--reasoning", choices=("low", "medium", "high"), default="medium")
     p.add_argument("--detail", choices=("low", "high", "auto", "original"), default="high")
@@ -728,10 +762,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--concurrency", type=int, default=5, help="Max parallel API requests.")
     p.add_argument("--limit", type=int, default=0, help="Limit images processed (0 = all).")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing .json files.")
+    p.add_argument("--skip-labeled-dir", type=Path, default=None, help="Skip stems already annotated in this dir.")
     p.add_argument("--dry-run-batch", action="store_true", help="Export .jsonl for OpenAI Batch API.")
     p.add_argument("--batch-output", type=Path, default=None, help="Output path for batch .jsonl.")
-    p.add_argument("--report", type=Path, default=None, help="Path for JSON summary report.")
-    p.add_argument("--preview", type=Path, default=None, help="Optional bbox preview PNG.")
+    p.add_argument("--batch-max-mb", type=float, default=150.0, help="Max size per batch JSONL shard in MiB (default: 150).")
+    p.add_argument(
+        "--import-batch-results",
+        nargs="+",
+        type=Path,
+        default=[],
+        help="Import one or more OpenAI Batch API output .jsonl files into X-AnyLabeling .json.",
+    )
+    p.add_argument("--report", dest="report_path", type=Path, default=None, help="Path for JSON summary report.")
+    p.add_argument("--preview", dest="preview_path", type=Path, default=None, help="Optional bbox preview PNG.")
     p.add_argument("--preview-count", type=int, default=6)
     p.add_argument("--eval-labeled-dir", type=Path, default=None, help="Evaluate generated JSONs against GT directory.")
     p.add_argument("--eval-output", type=Path, default=None, help="Optional JSON output for --eval-labeled-dir.")
@@ -741,27 +784,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     load_env()
     args = parse_args(argv)
-    cfg = LabelResponsesConfig(
-        images_dir=args.images_dir,
-        rules_path=args.rules,
-        output_dir=args.output_dir,
-        model=args.model,
-        reasoning=args.reasoning,
-        detail=args.detail,
-        classes=args.classes,
-        min_box_px=args.min_box_px,
-        dedup_iou=args.dedup_iou,
-        concurrency=args.concurrency,
-        limit=args.limit,
-        overwrite=args.overwrite,
-        dry_run_batch=args.dry_run_batch,
-        batch_output=args.batch_output,
-        report_path=args.report,
-        preview_path=args.preview,
-        preview_count=args.preview_count,
-    )
+    cfg = config_from_args(LabelResponsesConfig, args)
     try:
-        stats = run_label_responses(cfg)
+        stats = import_batch_results(cfg.import_batch_results, cfg) if cfg.import_batch_results else run_label_responses(cfg)
     except KeyboardInterrupt:
         print("\n[WARN] Interrupted by user (Ctrl+C).")
         return 130
