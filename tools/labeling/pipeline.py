@@ -75,7 +75,7 @@ class PipelineConfig:
     min_player_prob: float = 0.30
     max_unusable_prob: float = 0.50
     keep_empty_ratio: float = 0.10
-    keep_empty_mode: KeepEmptyMode = "of_empty"
+    keep_empty_mode: KeepEmptyMode = "of_kept"
     keep_empty_strategy: KeepEmptyStrategy = "hardest"
     filter_action: FilterAction = "move"
     decision_concurrency: int = 10
@@ -263,7 +263,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-player-prob", type=float, default=0.30)
     p.add_argument("--max-unusable-prob", type=float, default=0.50)
     p.add_argument("--keep-empty-ratio", type=float, default=0.10)
-    p.add_argument("--keep-empty-mode", choices=("of_empty", "of_kept"), default="of_empty")
+    p.add_argument("--keep-empty-mode", choices=("of_empty", "of_kept"), default="of_kept")
     p.add_argument("--keep-empty-strategy", choices=("hardest", "random"), default="hardest")
     p.add_argument("--filter-action", choices=("move", "copy", "dry_run"), default="move")
     p.add_argument("--decision-concurrency", type=int, default=10)

@@ -82,7 +82,7 @@ class FilterDecisionConfig:
     min_player_prob: float = 0.30
     max_unusable_prob: float = 0.50
     keep_empty_ratio: float = 0.10
-    keep_empty_mode: KeepEmptyMode = "of_empty"
+    keep_empty_mode: KeepEmptyMode = "of_kept"
     keep_empty_strategy: KeepEmptyStrategy = "hardest"
     action: FilterAction = "move"
     include_annotations: bool = True
@@ -301,7 +301,7 @@ def assign_routes(
     min_player_prob: float = 0.30,
     max_unusable_prob: float = 0.50,
     keep_empty_ratio: float = 0.10,
-    keep_empty_mode: KeepEmptyMode = "of_empty",
+    keep_empty_mode: KeepEmptyMode = "of_kept",
     keep_empty_strategy: KeepEmptyStrategy = "hardest",
     seed: int = 42,
 ) -> list[DecisionRecord]:
@@ -544,7 +544,8 @@ def render_html_report(
                 gt_failed = doc.get("checked") == "failed"
                 gt_has_player = (not gt_failed) and len(shapes) > 0
                 pred_pos = rec.route == "positive"
-                mismatch = (gt_has_player != pred_pos) and not (gt_failed and not pred_pos)
+                pred_kept = rec.route in ("positive", "hard_negative")
+                mismatch = pred_kept if gt_failed else (gt_has_player != pred_pos)
                 if gt_failed:
                     desc = html.escape(str(doc.get("description") or "failed")[:60])
                     gt_badge = f'<span class="badge gt-fail" title="{desc}">GT: failed</span>'
@@ -620,8 +621,8 @@ def render_html_report(
   .card.route-hard_negative {{ border-top: 3px solid #388bfd; }}
   .card.route-discard_low_prob {{ border-top: 3px solid #d29922; }}
   .card.route-discard_unusable {{ border-top: 3px solid #f85149; }}
-  .img-wrap {{ position: relative; width: 100%; aspect-ratio: 1 / 1; background: #000; }}
-  .img-wrap img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .img-wrap {{ position: relative; width: 100%; background: #000; }}
+  .img-wrap img {{ width: 100%; height: auto; display: block; }}
   .img-wrap svg.boxes {{ position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }}
   body.hide-boxes svg.boxes {{ display: none; }}
   .meta {{ padding: 8px 10px; font-size: 12px; }}
@@ -941,21 +942,25 @@ def evaluate_against_labeled_dir(
     *,
     thresholds: list[float] | None = None,
     max_unusable_prob: float = 0.50,
+    unusable_thresholds: list[float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate Decisions API predictions against existing X-AnyLabeling JSON ground truth."""
     thresholds = thresholds or [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    unusable_thresholds = unusable_thresholds or [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
     rows = read_jsonl(decisions_log)
-    by_name = {r["filename"]: r for r in rows if r.get("has_player_prob") is not None}
+    valid_rows = [r for r in rows if _is_valid_cached_row(r)]
+    by_name = {r["filename"]: r for r in valid_rows}
+    by_stem = {Path(r["filename"]).stem: r for r in valid_rows}
 
     matched: list[dict[str, Any]] = []
     for img_path in list_images(labeled_dir):
         json_path = img_path.with_suffix(".json")
-        if not json_path.is_file() or img_path.name not in by_name:
+        pred = by_name.get(img_path.name) or by_stem.get(img_path.stem)
+        if not json_path.is_file() or pred is None:
             continue
         doc = json.loads(json_path.read_text(encoding="utf-8"))
         gt_unusable = doc.get("checked") == "failed"
         gt_has_player = (not gt_unusable) and len(doc.get("shapes", [])) > 0
-        pred = by_name[img_path.name]
         matched.append(
             {
                 "filename": img_path.name,
@@ -1001,18 +1006,35 @@ def evaluate_against_labeled_dir(
             }
         )
 
-    # Unusable predicate metrics
-    u_tp = sum(1 for m in matched if m["gt_unusable"] and m["is_unusable_prob"] >= max_unusable_prob)
-    u_fp = sum(1 for m in matched if (not m["gt_unusable"]) and m["is_unusable_prob"] >= max_unusable_prob)
-    u_fn = sum(1 for m in matched if m["gt_unusable"] and m["is_unusable_prob"] < max_unusable_prob)
-    u_tn = sum(1 for m in matched if (not m["gt_unusable"]) and m["is_unusable_prob"] < max_unusable_prob)
+    def _unusable_stats(thr: float) -> dict[str, Any]:
+        u_tp = sum(1 for m in matched if m["gt_unusable"] and m["is_unusable_prob"] >= thr)
+        u_fp = sum(1 for m in matched if (not m["gt_unusable"]) and m["is_unusable_prob"] >= thr)
+        u_fn = sum(1 for m in matched if m["gt_unusable"] and m["is_unusable_prob"] < thr)
+        u_tn = sum(1 for m in matched if (not m["gt_unusable"]) and m["is_unusable_prob"] < thr)
+        prec = u_tp / (u_tp + u_fp) if (u_tp + u_fp) else 0.0
+        rec = u_tp / (u_tp + u_fn) if (u_tp + u_fn) else 0.0
+        return {
+            "max_unusable_prob": thr,
+            "tp": u_tp,
+            "fp": u_fp,
+            "fn": u_fn,
+            "tn": u_tn,
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+        }
 
+    u_at_default = _unusable_stats(max_unusable_prob)
     return {
         "labeled_dir": str(labeled_dir.resolve()),
         "decisions_log": str(decisions_log.resolve()),
         "matched_samples": len(matched),
         "max_unusable_prob": max_unusable_prob,
-        "unusable_confusion": {"tp": u_tp, "fp": u_fp, "fn": u_fn, "tn": u_tn},
+        "unusable_confusion": {k: u_at_default[k] for k in ("tp", "fp", "fn", "tn")},
+        "unusable_threshold_sweep": [_unusable_stats(t) for t in unusable_thresholds],
+        "unusable_gt_note": (
+            "is_unusable targets technical junk only (menu/map/inventory/blur); "
+            "X-AnyLabeling checked=='failed' may also include ambiguous distant silhouettes handled in Stage 5."
+        ),
         "threshold_sweep": sweep,
     }
 
@@ -1053,9 +1075,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--keep-empty-ratio",
         type=float,
         default=0.10,
-        help="Fraction of normal empty gameplay frames to retain (default: 0.10 = 10%%).",
+        help="Target empty-frame ratio (default: 0.10 = 10%% of kept frames when mode=of_kept).",
     )
-    p.add_argument("--keep-empty-mode", choices=("of_empty", "of_kept"), default="of_empty")
+    p.add_argument("--keep-empty-mode", choices=("of_empty", "of_kept"), default="of_kept")
     p.add_argument("--keep-empty-strategy", choices=("hardest", "random"), default="hardest")
     p.add_argument("--action", choices=("move", "copy", "dry_run"), default="move")
     p.add_argument("--concurrency", type=int, default=10, help="Max concurrent Decisions API calls.")

@@ -18,6 +18,7 @@ from tools.labeling.stages.filter_decision import (
     build_decision_questions,
     evaluate_against_labeled_dir,
     parse_decision_answers,
+    render_html_report,
     run_filter_decision,
 )
 
@@ -392,3 +393,65 @@ def test_is_unusable_refusal_routes_to_error(tmp_path: Path) -> None:
     assert report.errors == 1
     assert report.kept_positive == 0
     assert (crops_dir / "refused.png").is_file()
+
+
+def test_default_keep_empty_mode_is_of_kept() -> None:
+    # 9 positives + 90 clean empties with default ratio=0.10 -> keep 1 empty (1 / 10 = 10% of kept), not 9.
+    records = [
+        *[DecisionRecord(f"pos_{i}.png", f"pos_{i}.png", has_player_prob=0.9, is_unusable_prob=0.0) for i in range(9)],
+        *[
+            DecisionRecord(f"empty_{i:02d}.png", f"empty_{i:02d}.png", has_player_prob=i * 0.002, is_unusable_prob=0.0)
+            for i in range(90)
+        ],
+    ]
+    assert FilterDecisionConfig(input_dir=Path(".")).keep_empty_mode == "of_kept"
+    assign_routes(records, min_player_prob=0.30, keep_empty_ratio=0.10)
+    hard_negs = [r.filename for r in records if r.route == "hard_negative"]
+    assert hard_negs == ["empty_89.png"]
+
+
+def test_evaluate_stem_fallback_and_unusable_sweep(tmp_path: Path) -> None:
+    labeled_dir = tmp_path / "labeled"
+    labeled_dir.mkdir()
+    Image.new("RGB", (64, 64)).save(labeled_dir / "frame_a.jpg", format="JPEG")
+    (labeled_dir / "frame_a.json").write_text(json.dumps({"checked": False, "shapes": [{"label": "player"}]}))
+    Image.new("RGB", (64, 64)).save(labeled_dir / "frame_u.jpg", format="JPEG")
+    (labeled_dir / "frame_u.json").write_text(json.dumps({"checked": "failed", "shapes": []}))
+
+    log_path = tmp_path / "decisions.jsonl"
+    # Log has .png names while labeled_dir has .jpg names
+    write_jsonl_atomic(
+        log_path,
+        [
+            {"filename": "frame_a.png", "has_player_prob": 0.9, "is_unusable_prob": 0.05},
+            {"filename": "frame_u.png", "has_player_prob": 0.1, "is_unusable_prob": 0.45},
+        ],
+    )
+    res = evaluate_against_labeled_dir(
+        labeled_dir, log_path, thresholds=[0.3], max_unusable_prob=0.5, unusable_thresholds=[0.4, 0.6]
+    )
+    assert res["matched_samples"] == 2
+    assert res["unusable_confusion"] == {"tp": 0, "fp": 0, "fn": 1, "tn": 1}
+    assert res["unusable_threshold_sweep"][0]["tp"] == 1
+    assert res["unusable_threshold_sweep"][1]["tp"] == 0
+
+
+def test_html_report_flags_kept_failed_mismatch_and_supports_non_square(tmp_path: Path) -> None:
+    img_path = tmp_path / "wide.png"
+    Image.new("RGB", (120, 60), color=(10, 20, 30)).save(img_path, format="PNG")
+    (tmp_path / "wide.json").write_text(
+        json.dumps({"checked": "failed", "description": "ambiguous", "shapes": [], "imageWidth": 120, "imageHeight": 60}),
+        encoding="utf-8",
+    )
+    rec = DecisionRecord(
+        filename="wide.png",
+        source_path=str(img_path),
+        destination_path=str(img_path),
+        has_player_prob=0.25,
+        is_unusable_prob=0.0,
+        route="hard_negative",
+    )
+    html_path = render_html_report([rec], tmp_path / "inspect.html")
+    content = html_path.read_text(encoding="utf-8")
+    assert 'data-mismatch="1"' in content
+    assert "aspect-ratio: 1 / 1" not in content
