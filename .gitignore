@@ -10,9 +10,14 @@
 /data/raw/
 /data/prepared/
 /data/performance/
+/data/labeling/
 /reports/runs/
 /models/*.onnx
 /models/*.pt
+
+# Secrets / local environment config
+.env
+*.env
 
 # Scratch and logs
 *.log
