@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 from typing import Any, Literal
 
 import openai
@@ -29,6 +30,7 @@ from tools.labeling.common import (
 )
 
 ReasoningEffort = Literal["low", "medium", "high"]
+ImageDetail = Literal["low", "high", "auto", "original"]
 
 
 @dataclass
@@ -38,7 +40,10 @@ class LabelResponsesConfig:
     output_dir: Path | None = None
     model: str = "gpt-6.1-terra"
     reasoning: ReasoningEffort = "medium"
+    detail: ImageDetail = "high"
     classes: list[str] = field(default_factory=lambda: ["player"])
+    min_box_px: float = 2.0
+    dedup_iou: float = 0.85
     concurrency: int = 5
     limit: int = 0
     overwrite: bool = False
@@ -110,11 +115,23 @@ def build_schema(classes: list[str]) -> type[BaseModel]:
     )
 
 
+_NON_LABELING_SECTION_RE = re.compile(
+    r"(?ms)^##\s+[^\n]*(?:горячие\s+клавиши|hotkeys|x-anylabeling)[^\n]*\n.*?(?=^##\s+|\Z)"
+)
+
+
+def strip_non_labeling_sections(rules_text: str) -> str:
+    """Drop UI-only markdown sections (e.g., X-AnyLabeling hotkeys) before sending rules to the API."""
+    cleaned = _NON_LABELING_SECTION_RE.sub("", rules_text).strip()
+    return re.sub(r"(?:\n\s*---\s*)+\Z", "", cleaned).strip()
+
+
 def build_instructions(rules_text: str, classes: list[str]) -> str:
     """Static system prompt with rules prefix for OpenAI Prompt Caching."""
     labels = ", ".join(f'"{c}"' for c in classes)
+    rules_body = strip_non_labeling_sections(rules_text)
     return (
-        f"{rules_text.strip()}\n\n---\n"
+        f"{rules_body}\n\n---\n"
         f"Размечай кадры строго по правилам выше. Допустимые классы (`label`): {labels}.\n"
         "Координаты `x_min`, `y_min`, `x_max`, `y_max` — целые числа в нормализованной шкале 0..1000 "
         "(левый верхний угол = 0, правый нижний = 1000).\n"
@@ -124,7 +141,13 @@ def build_instructions(rules_text: str, classes: list[str]) -> str:
     )
 
 
-def build_user_input(width: int, height: int, data_uri: str) -> list[dict[str, Any]]:
+def build_user_input(
+    width: int,
+    height: int,
+    data_uri: str,
+    *,
+    detail: ImageDetail = "high",
+) -> list[dict[str, Any]]:
     return [
         {
             "role": "user",
@@ -136,10 +159,23 @@ def build_user_input(width: int, height: int, data_uri: str) -> list[dict[str, A
                         "Верни разметку в нормализованных координатах 0..1000."
                     ),
                 },
-                {"type": "input_image", "image_url": data_uri, "detail": "high"},
+                {"type": "input_image", "image_url": data_uri, "detail": detail},
             ],
         }
     ]
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
 
 
 def to_x_anylabeling_json(
@@ -147,23 +183,37 @@ def to_x_anylabeling_json(
     image_name: str,
     width: int,
     height: int,
+    *,
+    min_box_px: float = 2.0,
+    dedup_iou: float = 0.85,
+    provenance: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Convert normalized (0..1000) model response into X-AnyLabeling JSON."""
     discard = bool(ann.discard_frame)  # type: ignore[attr-defined]
     reason = str(ann.discard_reason or "").strip()  # type: ignore[attr-defined]
     shapes: list[dict[str, Any]] = []
+    kept_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
 
     if not discard:
         for b in ann.boxes:  # type: ignore[attr-defined]
-            x1 = max(0.0, min(float(width), round(b.x_min / 1000.0 * width, 2)))
-            y1 = max(0.0, min(float(height), round(b.y_min / 1000.0 * height, 2)))
-            x2 = max(0.0, min(float(width), round(b.x_max / 1000.0 * width, 2)))
-            y2 = max(0.0, min(float(height), round(b.y_max / 1000.0 * height, 2)))
-            if (x2 - x1) < 2.0 or (y2 - y1) < 2.0:
+            rx1 = max(0.0, min(float(width), round(b.x_min / 1000.0 * width, 2)))
+            ry1 = max(0.0, min(float(height), round(b.y_min / 1000.0 * height, 2)))
+            rx2 = max(0.0, min(float(width), round(b.x_max / 1000.0 * width, 2)))
+            ry2 = max(0.0, min(float(height), round(b.y_max / 1000.0 * height, 2)))
+            x1, x2 = (rx1, rx2) if rx1 <= rx2 else (rx2, rx1)
+            y1, y2 = (ry1, ry2) if ry1 <= ry2 else (ry2, ry1)
+            if (x2 - x1) < min_box_px or (y2 - y1) < min_box_px:
                 continue
+            label = str(b.label)
+            cand = (x1, y1, x2, y2)
+            if dedup_iou > 0.0 and any(
+                lbl == label and _box_iou(cand, prev) >= dedup_iou for lbl, prev in kept_boxes
+            ):
+                continue
+            kept_boxes.append((label, cand))
             shapes.append(
                 {
-                    "label": str(b.label),
+                    "label": label,
                     "score": None,
                     "points": [[x1, y1], [x2, y2]],
                     "group_id": None,
@@ -177,7 +227,7 @@ def to_x_anylabeling_json(
 
     doc = {
         "version": "2.5.4",
-        "flags": {},
+        "flags": dict(provenance) if provenance else {},
         "shapes": shapes,
         "imagePath": image_name,
         "imageData": None,
@@ -285,7 +335,9 @@ def render_bbox_preview(
             pts = shape.get("points", [])
             if len(pts) != 2:
                 continue
-            (x1, y1), (x2, y2) = pts
+            (px1, py1), (px2, py2) = pts
+            x1, x2 = min(px1, px2), max(px1, px2)
+            y1, y2 = min(py1, py2), max(py1, py2)
             rect = patches.Rectangle(
                 (x1, y1),
                 x2 - x1,
@@ -346,7 +398,7 @@ def write_batch_jsonl(
                     "body": {
                         "model": cfg.model,
                         "instructions": instructions,
-                        "input": build_user_input(width, height, data_uri),
+                        "input": build_user_input(width, height, data_uri, detail=cfg.detail),
                         "reasoning": {"effort": cfg.reasoning},
                         "text": {
                             "format": {
@@ -386,7 +438,7 @@ async def _process_image(
             client,
             model=cfg.model,
             instructions=instructions,
-            user_input=build_user_input(width, height, data_uri),
+            user_input=build_user_input(width, height, data_uri, detail=cfg.detail),
             reasoning=cfg.reasoning,
             schema=schema,
             name=path.name,
@@ -400,7 +452,21 @@ async def _process_image(
             details = getattr(usage, "input_tokens_details", None)
             stats.cached_tokens += getattr(details, "cached_tokens", 0) or 0
 
-        doc, box_count = to_x_anylabeling_json(ann, path.name, width, height)
+        provenance = {
+            "auto_labeled": True,
+            "model": cfg.model,
+            "reasoning": cfg.reasoning,
+            "detail": cfg.detail,
+        }
+        doc, box_count = to_x_anylabeling_json(
+            ann,
+            path.name,
+            width,
+            height,
+            min_box_px=cfg.min_box_px,
+            dedup_iou=cfg.dedup_iou,
+            provenance=provenance,
+        )
         out_path = out_dir / f"{path.stem}.json"
         await asyncio.to_thread(write_json_atomic, out_path, doc)
         labeled_pairs.append((path, out_path))
@@ -458,24 +524,24 @@ async def run_label_responses_async(
         write_json_atomic(report_path, asdict(stats))
         return stats
 
-    owns_client = client is None
-    if owns_client:
-        load_env()
-        resolved_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
-        if not resolved_key:
-            raise RuntimeError("OPENAI_API_KEY is not set (environment variable or .env).")
-        client = AsyncOpenAI(api_key=resolved_key, timeout=cfg.timeout, max_retries=0)
-
     labeled_pairs: list[tuple[Path, Path]] = []
-    try:
-        with tqdm(
-            total=len(pending),
-            desc="Stage 5: Auto-labeling (Responses API)",
-            unit="img",
-            disable=not show_progress,
-        ) as pbar:
-            pbar.set_postfix(ok=0, skip=stats.skipped, failed=0, err=0)
-            if pending:
+    if pending:
+        owns_client = client is None
+        if owns_client:
+            load_env()
+            resolved_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
+            if not resolved_key:
+                raise RuntimeError("OPENAI_API_KEY is not set (environment variable or .env).")
+            client = AsyncOpenAI(api_key=resolved_key, timeout=cfg.timeout, max_retries=0)
+
+        try:
+            with tqdm(
+                total=len(pending),
+                desc="Stage 5: Auto-labeling (Responses API)",
+                unit="img",
+                disable=not show_progress,
+            ) as pbar:
+                pbar.set_postfix(ok=0, skip=stats.skipped, failed=0, err=0)
                 rest = pending
                 # Warm up Prompt Cache with the first frame before parallelizing
                 if cfg.concurrency > 1 and len(pending) > 1:
@@ -493,9 +559,9 @@ async def run_label_responses_async(
                         )
 
                 await asyncio.gather(*(worker(p) for p in rest))
-    finally:
-        if owns_client and hasattr(client, "close"):
-            await client.close()
+        finally:
+            if owns_client and hasattr(client, "close"):
+                await client.close()
 
     report_path = cfg.report_path or (out_dir / "label_responses_report.json")
     write_json_atomic(report_path, asdict(stats))
@@ -517,6 +583,110 @@ def run_label_responses(
     return asyncio.run(
         run_label_responses_async(cfg, client=client, api_key=api_key, show_progress=show_progress)
     )
+
+
+def _load_annotation_boxes(
+    path: Path,
+    *,
+    label_aliases: dict[str, str] | None = None,
+) -> tuple[bool, list[tuple[str, tuple[float, float, float, float]]]] | None:
+    """Parse X-AnyLabeling JSON -> (is_failed, [(label, (x1, y1, x2, y2))]), or None if not an annotation."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("shapes"), list) or "imagePath" not in doc:
+        return None
+    is_failed = doc.get("checked") == "failed"
+    boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    if not is_failed:
+        for sh in doc["shapes"]:
+            pts = sh.get("points", [])
+            if len(pts) != 2:
+                continue
+            (px1, py1), (px2, py2) = pts
+            raw_lbl = str(sh.get("label", ""))
+            lbl = label_aliases.get(raw_lbl, raw_lbl) if label_aliases else raw_lbl
+            boxes.append((lbl, (min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2))))
+    return is_failed, boxes
+
+
+def evaluate_against_labeled_dir(
+    pred_dir: Path,
+    gt_dir: Path,
+    *,
+    iou_thresholds: tuple[float, ...] = (0.50, 0.75),
+    label_aliases: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate Stage 5 X-AnyLabeling JSON predictions against ground-truth JSONs by stem."""
+    gt_by_stem: dict[str, tuple[bool, list[tuple[str, tuple[float, float, float, float]]]]] = {}
+    for p in sorted(gt_dir.glob("*.json"), key=lambda x: x.name.lower()):
+        parsed = _load_annotation_boxes(p, label_aliases=label_aliases)
+        if parsed is not None:
+            gt_by_stem[p.stem] = parsed
+
+    paired: list[tuple[str, bool, list[Any], bool, list[Any]]] = []
+    for p in sorted(pred_dir.glob("*.json"), key=lambda x: x.name.lower()):
+        if p.stem not in gt_by_stem:
+            continue
+        parsed = _load_annotation_boxes(p, label_aliases=label_aliases)
+        if parsed is None:
+            continue
+        gt_failed, gt_boxes = gt_by_stem[p.stem]
+        pred_failed, pred_boxes = parsed
+        paired.append((p.stem, gt_failed, gt_boxes, pred_failed, pred_boxes))
+
+    d_tp = sum(1 for _, gf, _, pf, _ in paired if gf and pf)
+    d_fp = sum(1 for _, gf, _, pf, _ in paired if (not gf) and pf)
+    d_fn = sum(1 for _, gf, _, pf, _ in paired if gf and (not pf))
+    d_tn = sum(1 for _, gf, _, pf, _ in paired if (not gf) and (not pf))
+
+    iou_metrics: list[dict[str, Any]] = []
+    for thr in iou_thresholds:
+        tp = fp = fn = 0
+        matched_ious: list[float] = []
+        for _, gt_failed, gt_boxes, _, pred_boxes in paired:
+            if gt_failed:
+                continue
+            cand_pairs: list[tuple[float, int, int]] = []
+            for gi, (glbl, gbox) in enumerate(gt_boxes):
+                for pi, (plbl, pbox) in enumerate(pred_boxes):
+                    if glbl == plbl:
+                        iou = _box_iou(gbox, pbox)
+                        if iou >= thr:
+                            cand_pairs.append((iou, gi, pi))
+            cand_pairs.sort(reverse=True)
+            used_gt: set[int] = set()
+            used_pred: set[int] = set()
+            for iou, gi, pi in cand_pairs:
+                if gi not in used_gt and pi not in used_pred:
+                    used_gt.add(gi)
+                    used_pred.add(pi)
+                    matched_ious.append(iou)
+            tp += len(used_gt)
+            fp += len(pred_boxes) - len(used_pred)
+            fn += len(gt_boxes) - len(used_gt)
+        prec = tp / (tp + fp) if (tp + fp) else 0.0
+        rec = tp / (tp + fn) if (tp + fn) else 0.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
+        mean_iou = (sum(matched_ious) / len(matched_ious)) if matched_ious else 0.0
+        iou_metrics.append(
+            {
+                "iou_threshold": thr,
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "precision": round(prec, 4),
+                "recall": round(rec, 4),
+                "f1": round(f1, 4),
+                "mean_matched_iou": round(mean_iou, 4),
+            }
+        )
+
+    return {
+        "pred_dir": str(pred_dir.resolve()),
+        "gt_dir": str(gt_dir.resolve()),
+        "matched_files": len(paired),
+        "discard_confusion": {"tp": d_tp, "fp": d_fp, "fn": d_fn, "tn": d_tn},
+        "bbox_metrics": iou_metrics,
+    }
 
 
 def print_summary(stats: LabelStats) -> None:
@@ -551,7 +721,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH, help="Labeling rules markdown file.")
     p.add_argument("--model", default="gpt-6.1-terra", help="OpenAI Responses API model.")
     p.add_argument("--reasoning", choices=("low", "medium", "high"), default="medium")
+    p.add_argument("--detail", choices=("low", "high", "auto", "original"), default="high")
     p.add_argument("--classes", nargs="+", default=["player"], help="Target classes (default: player).")
+    p.add_argument("--min-box-px", type=float, default=2.0, help="Drop boxes narrower/shorter than this (px).")
+    p.add_argument("--dedup-iou", type=float, default=0.85, help="Class-aware NMS IoU to drop duplicate boxes (0 = off).")
     p.add_argument("--concurrency", type=int, default=5, help="Max parallel API requests.")
     p.add_argument("--limit", type=int, default=0, help="Limit images processed (0 = all).")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing .json files.")
@@ -560,6 +733,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--report", type=Path, default=None, help="Path for JSON summary report.")
     p.add_argument("--preview", type=Path, default=None, help="Optional bbox preview PNG.")
     p.add_argument("--preview-count", type=int, default=6)
+    p.add_argument("--eval-labeled-dir", type=Path, default=None, help="Evaluate generated JSONs against GT directory.")
+    p.add_argument("--eval-output", type=Path, default=None, help="Optional JSON output for --eval-labeled-dir.")
     return p.parse_args(argv)
 
 
@@ -572,7 +747,10 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=args.output_dir,
         model=args.model,
         reasoning=args.reasoning,
+        detail=args.detail,
         classes=args.classes,
+        min_box_px=args.min_box_px,
+        dedup_iou=args.dedup_iou,
         concurrency=args.concurrency,
         limit=args.limit,
         overwrite=args.overwrite,
@@ -588,6 +766,17 @@ def main(argv: list[str] | None = None) -> int:
         print("\n[WARN] Interrupted by user (Ctrl+C).")
         return 130
     print_summary(stats)
+    if args.eval_labeled_dir is not None:
+        eval_res = evaluate_against_labeled_dir(Path(stats.output_dir), args.eval_labeled_dir)
+        if args.eval_output:
+            write_json_atomic(args.eval_output, eval_res)
+        print(f"\n=== Stage 5 Evaluation ({eval_res['matched_files']} matched files) ===")
+        for row in eval_res["bbox_metrics"]:
+            print(
+                f"IoU>={row['iou_threshold']:.2f} | P={row['precision']:.3f} R={row['recall']:.3f} "
+                f"F1={row['f1']:.3f} mean_IoU={row['mean_matched_iou']:.3f} "
+                f"(TP={row['tp']} FP={row['fp']} FN={row['fn']})"
+            )
     return 0 if stats.errors == 0 else 1
 
 

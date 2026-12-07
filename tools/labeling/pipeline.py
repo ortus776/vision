@@ -84,6 +84,7 @@ class PipelineConfig:
     rules_path: Path = DEFAULT_RULES_PATH
     label_model: str = "gpt-6.1-terra"
     label_reasoning: ReasoningEffort = "medium"
+    label_detail: ImageDetail = "high"
     classes: list[str] = field(default_factory=lambda: ["player"])
     label_concurrency: int = 5
     dry_run_batch: bool = False
@@ -204,6 +205,7 @@ def run_pipeline(
             rules_path=cfg.rules_path,
             model=cfg.label_model,
             reasoning=cfg.label_reasoning,
+            detail=cfg.label_detail,
             classes=cfg.classes,
             concurrency=cfg.label_concurrency,
             limit=cfg.limit,
@@ -272,6 +274,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH)
     p.add_argument("--label-model", default="gpt-6.1-terra")
     p.add_argument("--label-reasoning", choices=("low", "medium", "high"), default="medium")
+    p.add_argument("--label-detail", choices=("low", "high", "auto", "original"), default="high")
     p.add_argument("--classes", nargs="+", default=["player"])
     p.add_argument("--label-concurrency", type=int, default=5)
     p.add_argument("--dry-run-batch", action="store_true")
@@ -315,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         rules_path=args.rules,
         label_model=args.label_model,
         label_reasoning=args.label_reasoning,
+        label_detail=args.label_detail,
         classes=args.classes,
         label_concurrency=args.label_concurrency,
         dry_run_batch=args.dry_run_batch,

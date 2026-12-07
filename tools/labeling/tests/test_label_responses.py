@@ -11,7 +11,9 @@ from PIL import Image
 
 from tools.labeling.stages.label_responses import (
     LabelResponsesConfig,
+    build_instructions,
     build_schema,
+    evaluate_against_labeled_dir,
     run_label_responses,
     to_x_anylabeling_json,
 )
@@ -24,7 +26,7 @@ class FakeResponsesAPI:
 
     async def parse(self, *, model: str, instructions: str, input: Any, reasoning: Any, text_format: Any) -> Any:
         idx = len(self.calls)
-        self.calls.append({"model": model, "instructions": instructions, "reasoning": reasoning})
+        self.calls.append({"model": model, "instructions": instructions, "input": input, "reasoning": reasoning})
         data = self.payloads[idx % len(self.payloads)]
         parsed = text_format.model_validate(data)
         return SimpleNamespace(
@@ -155,3 +157,109 @@ def test_run_label_responses_dry_run_batch(tmp_path: Path) -> None:
     req = json.loads(lines[0])
     assert req["url"] == "/v1/responses"
     assert req["custom_id"] == "sample.png"
+
+
+def test_strip_hotkeys_section_and_postprocess_boxes() -> None:
+    rules = (
+        "# Rules\n\n## 1. Classes\nLabel player.\n\n---\n\n"
+        "## 5. Основные горячие клавиши (X-AnyLabeling)\n| D / A | next |\n"
+    )
+    inst = build_instructions(rules, ["player"])
+    assert "Label player." in inst
+    assert "горячие клавиши" not in inst
+    assert "D / A" not in inst
+
+    schema = build_schema(["player"])
+    ann = schema.model_validate(
+        {
+            "discard_frame": False,
+            "discard_reason": "",
+            "boxes": [
+                # Reversed coordinates must normalize instead of dropping
+                {"label": "player", "x_min": 500, "y_min": 600, "x_max": 200, "y_max": 100},
+                # Near-identical duplicate (IoU > 0.85) must be suppressed
+                {"label": "player", "x_min": 202, "y_min": 102, "x_max": 498, "y_max": 598},
+                # Distinct second player kept
+                {"label": "player", "x_min": 700, "y_min": 200, "x_max": 850, "y_max": 500},
+            ],
+        }
+    )
+    doc, count = to_x_anylabeling_json(
+        ann,
+        "f.png",
+        1000,
+        1000,
+        provenance={"auto_labeled": True, "model": "gpt-6.1-terra"},
+    )
+    assert count == 2
+    assert doc["shapes"][0]["points"] == [[200.0, 100.0], [500.0, 600.0]]
+    assert doc["flags"] == {"auto_labeled": True, "model": "gpt-6.1-terra"}
+
+
+def test_empty_pending_skips_api_key_and_detail_propagates(tmp_path: Path, monkeypatch: Any) -> None:
+    images_dir = tmp_path / "keep"
+    images_dir.mkdir()
+    rules_path = tmp_path / "rules.md"
+    rules_path.write_text("# Rules", encoding="utf-8")
+    Image.new("RGB", (64, 64)).save(images_dir / "done.png", format="PNG")
+    (images_dir / "done.json").write_text('{"shapes": []}', encoding="utf-8")
+
+    # No OPENAI_API_KEY and no client: must succeed without raising when pending == []
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    stats = run_label_responses(LabelResponsesConfig(images_dir=images_dir, rules_path=rules_path), show_progress=False)
+    assert stats.skipped == 1 and stats.processed == 0
+
+    # Verify detail="original" flows into Responses API and provenance flags
+    Image.new("RGB", (64, 64)).save(images_dir / "new.png", format="PNG")
+    fake_client = FakeOpenAIClient([{"discard_frame": False, "discard_reason": "", "boxes": []}])
+    run_label_responses(
+        LabelResponsesConfig(images_dir=images_dir, rules_path=rules_path, detail="original", concurrency=1),
+        client=fake_client,
+        show_progress=False,
+    )
+    img_part = fake_client.responses.calls[0]["input"][0]["content"][1]
+    assert img_part["detail"] == "original"
+    saved = json.loads((images_dir / "new.json").read_text(encoding="utf-8"))
+    assert saved["flags"]["detail"] == "original" and saved["flags"]["auto_labeled"] is True
+
+
+def test_evaluate_against_labeled_dir_metrics(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred"
+    gt_dir = tmp_path / "gt"
+    pred_dir.mkdir()
+    gt_dir.mkdir()
+
+    def write_ann(d: Path, stem: str, shapes: list[dict[str, Any]], checked: Any = False) -> None:
+        (d / f"{stem}.json").write_text(
+            json.dumps({"imagePath": f"{stem}.png", "checked": checked, "shapes": shapes}),
+            encoding="utf-8",
+        )
+
+    # Exact match + shifted box (IoU between 0.5 and 0.75) + 1 FP
+    write_ann(
+        gt_dir,
+        "f1",
+        [
+            {"label": "player", "points": [[0, 0], [100, 100]]},
+            {"label": "player", "points": [[200, 200], [300, 300]]},
+        ],
+    )
+    write_ann(
+        pred_dir,
+        "f1",
+        [
+            {"label": "player", "points": [[0, 0], [100, 100]]},  # IoU = 1.0
+            {"label": "player", "points": [[220, 200], [320, 300]]},  # IoU = 8000 / 12000 = 0.667
+            {"label": "player", "points": [[400, 400], [450, 450]]},  # FP
+        ],
+    )
+    # Discard match
+    write_ann(gt_dir, "f2", [], checked="failed")
+    write_ann(pred_dir, "f2", [], checked="failed")
+
+    res = evaluate_against_labeled_dir(pred_dir, gt_dir)
+    assert res["matched_files"] == 2
+    assert res["discard_confusion"] == {"tp": 1, "fp": 0, "fn": 0, "tn": 1}
+    m50, m75 = res["bbox_metrics"]
+    assert m50["tp"] == 2 and m50["fp"] == 1 and m50["fn"] == 0
+    assert m75["tp"] == 1 and m75["fp"] == 2 and m75["fn"] == 1
