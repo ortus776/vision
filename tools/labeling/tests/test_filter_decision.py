@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image
+import pytest
 
-from tools.labeling.common import write_jsonl_atomic
+from tools.labeling.common import read_jsonl, write_jsonl_atomic
 from tools.labeling.stages.filter_decision import (
     DecisionRecord,
     FilterDecisionConfig,
@@ -218,3 +219,176 @@ def test_build_decision_questions_structure() -> None:
     assert len(qs) == 2
     assert qs[0]["type"] == "predicate" and qs[0]["name"] == "has_player"
     assert qs[1]["type"] == "predicate" and qs[1]["name"] == "is_unusable"
+
+
+def test_checkpointing_recovers_after_midrun_interrupt(tmp_path: Path) -> None:
+    crops_dir = tmp_path / "crops"
+    filtered = tmp_path / "filtered"
+    crops_dir.mkdir()
+    names = [f"img_{i:02d}.png" for i in range(4)]
+    for name in names:
+        Image.new("RGB", (32, 32), color=(10, 20, 30)).save(crops_dir / name, format="PNG")
+
+    class InterruptingAPI:
+        def __init__(self, interrupt_on: int) -> None:
+            self.interrupt_on = interrupt_on
+            self.calls = 0
+
+        async def create(self, *, model: str, input: Any, questions: Any) -> Any:
+            self.calls += 1
+            if self.calls == self.interrupt_on:
+                raise KeyboardInterrupt("simulated ctrl+c")
+            return SimpleNamespace(
+                model=model,
+                answers=[
+                    SimpleNamespace(type="predicate", name="has_player", probability=0.8),
+                    SimpleNamespace(type="predicate", name="is_unusable", probability=0.05),
+                ],
+                usage=None,
+            )
+
+    cfg = FilterDecisionConfig(
+        input_dir=crops_dir,
+        keep_dir=filtered / "keep",
+        discard_dir=filtered / "discard_low_prob",
+        unusable_dir=filtered / "discard_unusable",
+        action="dry_run",
+        concurrency=1,
+    )
+    first_client = SimpleNamespace(decisions=InterruptingAPI(interrupt_on=3))
+    with pytest.raises(KeyboardInterrupt):
+        run_filter_decision(cfg, client=first_client, show_progress=False)
+
+    log_path = filtered / "decisions.jsonl"
+    assert log_path.is_file()
+    assert len(read_jsonl(log_path)) == 2
+
+    resume_client = SimpleNamespace(decisions=InterruptingAPI(interrupt_on=99))
+    report = run_filter_decision(cfg, client=resume_client, show_progress=False)
+    assert report.cached_hits == 2
+    assert report.api_calls == 2
+    assert resume_client.decisions.calls == 2
+    assert len(read_jsonl(log_path)) == 4
+
+
+def test_partial_limit_runs_merge_decisions_and_reroute_empty_input_dir(tmp_path: Path) -> None:
+    crops_dir = tmp_path / "crops"
+    filtered = tmp_path / "filtered"
+    crops_dir.mkdir()
+    prob_map = {
+        "01_hi.png": (0.90, 0.02),
+        "02_mid.png": (0.25, 0.02),
+        "03_lo.png": (0.05, 0.02),
+        "04_junk.png": (0.10, 0.90),
+    }
+    for name in prob_map:
+        Image.new("RGB", (32, 32), color=(40, 50, 60)).save(crops_dir / name, format="PNG")
+
+    def make_cfg(**overrides: Any) -> FilterDecisionConfig:
+        base: dict[str, Any] = dict(
+            input_dir=crops_dir,
+            keep_dir=filtered / "keep",
+            discard_dir=filtered / "discard_low_prob",
+            unusable_dir=filtered / "discard_unusable",
+            min_player_prob=0.30,
+            keep_empty_ratio=0.0,
+            action="move",
+            concurrency=1,
+        )
+        base.update(overrides)
+        return FilterDecisionConfig(**base)
+
+    # Batch 1: first 2 files moved out of crops_dir
+    client1 = FakeOpenAIClient({"01_hi.png": (0.90, 0.02), "02_mid.png": (0.25, 0.02)})
+    r1 = run_filter_decision(make_cfg(limit=2), client=client1, show_progress=False)
+    assert r1.api_calls == 2
+
+    # Batch 2: remaining 2 files moved; decisions.jsonl must keep all 4 entries
+    client2 = FakeOpenAIClient({"03_lo.png": (0.05, 0.02), "04_junk.png": (0.10, 0.90)})
+    r2 = run_filter_decision(make_cfg(limit=2), client=client2, show_progress=False)
+    assert r2.api_calls == 2
+    assert list(crops_dir.glob("*.png")) == []
+    log_path = filtered / "decisions.jsonl"
+    assert len(read_jsonl(log_path)) == 4
+    assert (filtered / "discard_low_prob" / "02_mid.png").is_file()
+
+    # Offline reroute with empty crops_dir: lowering threshold to 0.20 moves 02_mid.png -> keep/
+    offline_client = FakeOpenAIClient({})
+    r3 = run_filter_decision(
+        make_cfg(from_decisions=log_path, min_player_prob=0.20),
+        client=offline_client,
+        show_progress=False,
+    )
+    assert len(offline_client.decisions.calls) == 0
+    assert r3.total_found == 4
+    assert r3.cached_hits == 4
+    assert r3.kept_positive == 2
+    assert (filtered / "keep" / "01_hi.png").is_file()
+    assert (filtered / "keep" / "02_mid.png").is_file()
+    assert (filtered / "discard_low_prob" / "03_lo.png").is_file()
+    assert (filtered / "discard_unusable" / "04_junk.png").is_file()
+
+
+def test_cache_invalidates_on_model_prompt_or_image_change(tmp_path: Path) -> None:
+    crops_dir = tmp_path / "crops"
+    filtered = tmp_path / "filtered"
+    crops_dir.mkdir()
+    img_path = crops_dir / "frame.png"
+    Image.new("RGB", (32, 32), color=(1, 2, 3)).save(img_path, format="PNG")
+
+    def run_once(**overrides: Any) -> Any:
+        client = FakeOpenAIClient({"frame.png": (0.7, 0.05)})
+        cfg = FilterDecisionConfig(
+            input_dir=crops_dir,
+            keep_dir=filtered / "keep",
+            discard_dir=filtered / "discard_low_prob",
+            unusable_dir=filtered / "discard_unusable",
+            action="dry_run",
+            concurrency=1,
+            **overrides,
+        )
+        return run_filter_decision(cfg, client=client, show_progress=False)
+
+    assert run_once().api_calls == 1
+    assert run_once().cached_hits == 1
+    assert run_once(model="gpt-6-luna-v2").api_calls == 1
+    assert run_once(model="gpt-6-luna-v2", has_player_instructions="custom prompt").api_calls == 1
+
+    # Changing image content invalidates cache even with identical config
+    Image.new("RGB", (32, 32), color=(200, 100, 50)).save(img_path, format="PNG")
+    assert run_once(model="gpt-6-luna-v2", has_player_instructions="custom prompt").api_calls == 1
+
+
+def test_is_unusable_refusal_routes_to_error(tmp_path: Path) -> None:
+    rec = DecisionRecord("a.png", "a.png", has_player_prob=0.9, is_unusable_prob=None, is_unusable_refusal=True)
+    assign_routes([rec])
+    assert rec.route == "error"
+
+    crops_dir = tmp_path / "crops"
+    filtered = tmp_path / "filtered"
+    crops_dir.mkdir()
+    Image.new("RGB", (32, 32), color=(10, 10, 10)).save(crops_dir / "refused.png", format="PNG")
+
+    class RefusalAPI:
+        async def create(self, *, model: str, input: Any, questions: Any) -> Any:
+            return SimpleNamespace(
+                model=model,
+                answers=[
+                    SimpleNamespace(type="predicate", name="has_player", probability=0.8),
+                    SimpleNamespace(type="refusal", name="is_unusable"),
+                ],
+                usage=None,
+            )
+
+    cfg = FilterDecisionConfig(
+        input_dir=crops_dir,
+        keep_dir=filtered / "keep",
+        discard_dir=filtered / "discard_low_prob",
+        unusable_dir=filtered / "discard_unusable",
+        action="move",
+        concurrency=1,
+    )
+    report = run_filter_decision(cfg, client=SimpleNamespace(decisions=RefusalAPI()), show_progress=False)
+    assert report.errors == 1
+    assert report.kept_positive == 0
+    assert (crops_dir / "refused.png").is_file()

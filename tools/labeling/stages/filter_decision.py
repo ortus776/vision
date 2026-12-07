@@ -30,11 +30,14 @@ from tqdm import tqdm
 
 from tools.labeling.common import (
     DEFAULT_DATA_ROOT,
+    append_jsonl_record,
     encode_image_data_uri,
     list_images,
     load_env,
     open_rgb_image,
     read_jsonl,
+    sha256_file,
+    sha256_json,
     transfer_file_with_annotations,
     write_json_atomic,
     write_jsonl_atomic,
@@ -111,6 +114,71 @@ class DecisionRecord:
     route: str = "pending"
     destination_path: str = ""
     error: str = ""
+    config_hash: str = ""
+    file_sha256: str = ""
+
+
+def decision_config_hash(cfg: FilterDecisionConfig) -> str:
+    """Deterministic fingerprint of API parameters that affect decision probabilities."""
+    return sha256_json(
+        {
+            "model": cfg.model,
+            "detail": cfg.detail,
+            "system_context": cfg.system_context,
+            "has_player_instructions": cfg.has_player_instructions,
+            "is_unusable_instructions": cfg.is_unusable_instructions,
+        }
+    )
+
+
+def _is_valid_cached_row(
+    row: dict[str, Any],
+    *,
+    cfg_hash: str | None = None,
+    file_hash: str | None = None,
+) -> bool:
+    if row.get("error") or row.get("has_player_prob") is None or row.get("is_unusable_refusal", False):
+        return False
+    if cfg_hash is not None and row.get("config_hash") != cfg_hash:
+        return False
+    if file_hash is not None and row.get("file_sha256") != file_hash:
+        return False
+    return True
+
+
+def _load_decisions_by_name(path: Path | None) -> dict[str, dict[str, Any]]:
+    """Load latest record per filename from a JSONL log, preferring valid rows over later errors."""
+    if path is None or not path.is_file():
+        return {}
+    by_name: dict[str, dict[str, Any]] = {}
+    for row in read_jsonl(path):
+        fname = row.get("filename")
+        if not fname:
+            continue
+        prev = by_name.get(fname)
+        if prev is not None and _is_valid_cached_row(prev) and not _is_valid_cached_row(row):
+            continue
+        by_name[fname] = row
+    return by_name
+
+
+def _resolve_from_decisions_images(
+    rows: dict[str, dict[str, Any]],
+    search_dirs: list[Path],
+) -> list[Path]:
+    """Locate already-scored images across recorded paths and routed directories."""
+    resolved: list[Path] = []
+    for fname in sorted(rows, key=str.lower):
+        row = rows[fname]
+        candidates = [
+            *(Path(p) for p in (row.get("destination_path"), row.get("source_path")) if p),
+            *(d / fname for d in search_dirs),
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                resolved.append(cand)
+                break
+    return resolved
 
 
 @dataclass
@@ -249,7 +317,7 @@ def assign_routes(
     clean_empty: list[DecisionRecord] = []
 
     for rec in records:
-        if rec.error or rec.has_player_prob is None:
+        if rec.error or rec.has_player_prob is None or rec.is_unusable_refusal:
             rec.route = "error"
             continue
         p_unusable = rec.is_unusable_prob if rec.is_unusable_prob is not None else 0.0
@@ -346,6 +414,13 @@ async def request_decision_with_retries(
     raise RuntimeError("Unreachable")
 
 
+def _existing_image_path(rec: DecisionRecord) -> Path | None:
+    for raw in (rec.destination_path, rec.source_path):
+        if raw and Path(raw).is_file():
+            return Path(raw)
+    return None
+
+
 def _save_preview(records: list[DecisionRecord], preview_path: Path, *, per_route: int = 4, seed: int = 42) -> None:
     routes = ["positive", "hard_negative", "discard_low_prob", "discard_unusable"]
     rng = random.Random(seed)
@@ -353,7 +428,7 @@ def _save_preview(records: list[DecisionRecord], preview_path: Path, *, per_rout
 
     for rname in routes:
         candidates = [r for r in records if r.route == rname]
-        existing = [r for r in candidates if Path(r.destination_path or r.source_path).is_file()]
+        existing = [r for r in candidates if _existing_image_path(r) is not None]
         if existing:
             chosen = rng.sample(existing, min(per_route, len(existing)))
             grouped.append((rname, chosen))
@@ -392,7 +467,10 @@ def _save_preview(records: list[DecisionRecord], preview_path: Path, *, per_rout
                 ax.axis("off")
                 continue
             rec = items[col_idx]
-            img_path = Path(rec.destination_path or rec.source_path)
+            img_path = _existing_image_path(rec)
+            if img_path is None:
+                ax.axis("off")
+                continue
             ax.imshow(open_rgb_image(img_path))
             pp = f"{rec.has_player_prob:.2f}" if rec.has_player_prob is not None else "n/a"
             pu = f"{rec.is_unusable_prob:.2f}" if rec.is_unusable_prob is not None else "n/a"
@@ -608,12 +686,28 @@ async def run_filter_decision_async(
     show_progress: bool = True,
 ) -> FilterDecisionReport:
     """Execute Stage 4 asynchronously (score via Decisions API, assign routes, move/copy files)."""
-    if not cfg.input_dir.is_dir():
+    if cfg.from_decisions is not None and not cfg.from_decisions.is_file():
+        raise FileNotFoundError(f"Decisions cache file not found: {cfg.from_decisions}")
+    if cfg.from_decisions is None and not cfg.input_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {cfg.input_dir}")
 
     keep_dir = cfg.keep_dir or cfg.input_dir
     decisions_log_path = cfg.decisions_log or (cfg.discard_dir.parent / "decisions.jsonl")
-    all_images = list_images(cfg.input_dir)
+
+    existing_log_rows = _load_decisions_by_name(decisions_log_path)
+    if cfg.from_decisions is not None:
+        cache_rows = _load_decisions_by_name(cfg.from_decisions)
+    elif cfg.overwrite_cache:
+        cache_rows = {}
+    else:
+        cache_rows = existing_log_rows
+
+    all_images = list_images(cfg.input_dir) if cfg.input_dir.is_dir() else []
+    if not all_images and cfg.from_decisions is not None:
+        # After an earlier `--action move`, input_dir is empty; locate routed files via cache paths.
+        all_images = _resolve_from_decisions_images(
+            cache_rows, [keep_dir, cfg.discard_dir, cfg.unusable_dir]
+        )
     if cfg.limit > 0:
         all_images = all_images[: cfg.limit]
 
@@ -633,23 +727,24 @@ async def run_filter_decision_async(
         decisions_log=str(decisions_log_path.resolve()),
     )
 
-    # Load cached decisions if available
-    cached_by_name: dict[str, dict[str, Any]] = {}
-    cache_source = cfg.from_decisions or (
-        decisions_log_path if (not cfg.overwrite_cache and decisions_log_path.is_file()) else None
-    )
-    if cache_source is not None and cache_source.is_file():
-        for row in read_jsonl(cache_source):
-            fname = row.get("filename")
-            if fname and not row.get("error") and row.get("has_player_prob") is not None:
-                cached_by_name[fname] = row
-
+    cfg_hash = decision_config_hash(cfg)
     records: list[DecisionRecord] = []
     pending_paths: list[tuple[int, Path]] = []
 
     for idx, img_path in enumerate(all_images):
-        cached = cached_by_name.get(img_path.name)
-        if cached is not None:
+        cached = cache_rows.get(img_path.name)
+        if cfg.from_decisions is not None:
+            file_hash = str(cached.get("file_sha256", "")) if cached else ""
+            is_hit = cached is not None and _is_valid_cached_row(cached)
+            row_cfg_hash = str(cached.get("config_hash", "")) if cached else cfg_hash
+        else:
+            file_hash = await asyncio.to_thread(sha256_file, img_path)
+            is_hit = cached is not None and _is_valid_cached_row(
+                cached, cfg_hash=cfg_hash, file_hash=file_hash
+            )
+            row_cfg_hash = cfg_hash
+
+        if is_hit and cached is not None:
             report.cached_hits += 1
             records.append(
                 DecisionRecord(
@@ -663,10 +758,17 @@ async def run_filter_decision_async(
                     ),
                     has_player_refusal=bool(cached.get("has_player_refusal", False)),
                     is_unusable_refusal=bool(cached.get("is_unusable_refusal", False)),
+                    config_hash=row_cfg_hash,
+                    file_sha256=file_hash,
                 )
             )
         else:
-            rec = DecisionRecord(filename=img_path.name, source_path=str(img_path))
+            rec = DecisionRecord(
+                filename=img_path.name,
+                source_path=str(img_path),
+                config_hash=cfg_hash,
+                file_sha256=file_hash,
+            )
             records.append(rec)
             pending_paths.append((idx, img_path))
 
@@ -691,6 +793,7 @@ async def run_filter_decision_async(
             is_unusable_instructions=cfg.is_unusable_instructions,
         )
         sem = asyncio.Semaphore(max(1, cfg.concurrency))
+        checkpoint_lock = asyncio.Lock()
 
         async def _score_one(rec_idx: int, img_path: Path, pbar: tqdm) -> None:
             async with sem:
@@ -720,8 +823,15 @@ async def run_filter_decision_async(
                     if p_player is None:
                         rec.error = "has_player_refusal_or_missing"
                         report.errors += 1
+                        report.error_details.append({"file": img_path.name, "error": rec.error})
+                    elif ref_u or p_unusable is None:
+                        rec.error = "is_unusable_refusal_or_missing"
+                        report.errors += 1
+                        report.error_details.append({"file": img_path.name, "error": rec.error})
                     else:
                         report.api_calls += 1
+                        async with checkpoint_lock:
+                            await asyncio.to_thread(append_jsonl_record, decisions_log_path, asdict(rec))
 
                     usage = getattr(resp, "usage", None)
                     if usage:
@@ -783,7 +893,7 @@ async def run_filter_decision_async(
             continue
 
         if cfg.action == "dry_run":
-            rec.destination_path = str(target_dir / src.name)
+            rec.destination_path = str(src)
         else:
             dst_img, _ = transfer_file_with_annotations(
                 src,
@@ -793,7 +903,13 @@ async def run_filter_decision_async(
             )
             rec.destination_path = str(dst_img)
 
-    write_jsonl_atomic(decisions_log_path, (asdict(r) for r in records))
+    merged_rows = dict(existing_log_rows)
+    for rec in records:
+        merged_rows[rec.filename] = asdict(rec)
+    write_jsonl_atomic(
+        decisions_log_path,
+        (merged_rows[fname] for fname in sorted(merged_rows, key=str.lower)),
+    )
     report_path = cfg.report_path or (decisions_log_path.parent / "filter_decision_report.json")
     write_json_atomic(report_path, asdict(report))
 
@@ -997,7 +1113,12 @@ def main(argv: list[str] | None = None) -> int:
         preview_per_route=args.preview_per_route,
         html_report_path=args.html_report,
     )
-    report = run_filter_decision(cfg)
+    try:
+        report = run_filter_decision(cfg)
+    except KeyboardInterrupt:
+        log_path = cfg.decisions_log or (cfg.discard_dir.parent / "decisions.jsonl")
+        print(f"\n[WARN] Interrupted by user (Ctrl+C). Completed scores are checkpointed in: {log_path}")
+        return 130
     print(
         f"\n[Stage 4: Decisions API ({report.model})] found={report.total_found} | "
         f"kept_pos={report.kept_positive} | kept_hard_neg={report.kept_hard_negative} | "

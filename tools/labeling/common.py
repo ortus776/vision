@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -136,6 +137,29 @@ def write_jsonl_atomic(path: Path, records: Iterable[dict[str, Any]]) -> None:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         raise
+
+
+def sha256_file(path: Path) -> str:
+    """Return hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_json(payload: Any, *, length: int = 16) -> str:
+    """Return deterministic truncated SHA-256 digest of a JSON-serializable payload."""
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:length]
+
+
+def append_jsonl_record(path: Path, record: dict[str, Any]) -> None:
+    """Append one UTF-8 JSONL record and flush immediately (for crash-safe checkpointing)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
